@@ -1,11 +1,11 @@
 # muse-metal · Muse-Glimmer-1.5-30B (Rust + Metal 4)
 
-**1.92× faster than `llama.cpp` (`72 t/s` avg · `79 t/s` peak vs. `35.7 t/s`) · 10/13 (76.9%) DeepSWE bare · 25 GiB · 1M KV**
+**1.92× faster than `llama.cpp` (`73 t/s` avg · `79 t/s` task-avg peak vs. `35.7 t/s`) · 10/13 (76.9%) DeepSWE bare · 25 GiB · 1M KV**
 
 | Engine | DeepSWE (9 repos · C1–C3) | Score | C1 Clock | Avg / Peak Speed | RAM |
 |---|---|---:|---:|---:|---:|
-| **`muse-metal` v4** *(this repo)* | 🟩 🟨 🟩 🟩 🟩 🟨 🟩 🟩 🟩 | **7/9** *(**10/13** C1–C4)* | **53m 00s** | **72 / 79 t/s** (1.92×) | 25 GiB |
-| [`qwen4-metal` v5](https://github.com/djkz/qwen4-metal) | 🟩 🟩 🟩 · · · · · · | **3/3** *(C2–C3 next)* | 57m 20s | **89 / 139 t/s** (1.61× @ 82K) | 26.5 GiB |
+| **`muse-metal` v4** *(this repo)* | 🟩 🟨 🟩 🟩 🟩 🟨 🟩 🟩 🟩 | **7/9** *(**10/13** C1–C4)* | **53m 00s** | **73 / 79 t/s** *(1.92× C1 wall)* | 25 GiB |
+| [`qwen4-metal` v5](https://github.com/djkz/qwen4-metal) | 🟩 🟩 🟩 · · · · · · | **3/3** *(C2–C3 next)* | 57m 20s | **89–96 t/s** live *(139 greedy, 1.61× vs. no-draft)* | 26.5 GiB |
 | [`erisinky` 4L](https://github.com/djkz/erisinky) *(bare)* | 🟩 🟥 🟥 · · · 🟨 🟨 · | 1/5 | — | 66 / 117 t/s | 25 GiB |
 
 `🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *C1–C3: ofetch, fastapi, obsidian, textual, prom, dynamo, bandit, happydom, httpx · C4 (`muse-metal` `3/4`): `🟩` ipython, `🟩` etree, `🟩` mnamer, `🟨` superjson (`78/80`)*
@@ -14,7 +14,7 @@
 > - **vs. `llama.cpp` / Ollama:** **`1.92×` faster wall clock** (`53m 00s` vs. `101m 45s` on Cohort 1) and **`1.94×` faster decode** (`69.3–79.2` vs. `35.7 t/s`) on identical `Muse-Glimmer-1.5-30B` weights, inside **`25 GiB` RAM** with native **`1M` lazy KV**.
 > - **vs. [`qwen4-metal`](https://github.com/djkz/qwen4-metal) & [`erisinky`](https://github.com/djkz/erisinky):** This is the **heavyweight deep-reasoning coder** of the trio (**`10/13` = `76.9%` DeepSWE bare**, `8,386/8,393` = `99.92%` tests, `0` P2P regressions). Even at lower raw `tok/s` than `qwen4-metal`, **Muse finishes hard multi-file tasks in roughly the same wall clock** (`53m 00s` vs. `57m 20s` on Cohort 1) because 30B dense solves the same repos with **`39%` fewer tokens** (`133.8K` vs. `219.1K`). Reach for `muse-metal` when correctness on hard repos is #1; `qwen4-metal` for fast medium tasks & `200K+` iteration loops; `erisinky` for instant-KV memory & multi-day conversational recall.
 
-> **Metal 4 Engines:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`10/13` DeepSWE, `72–79 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`3/3` C1, `89–139 t/s`, `26.5 GiB`) · [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S, instant `.zrk` KV) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
+> **Metal 4 Engines:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`10/13` DeepSWE, `73–79 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`3/3` C1, `89–96 t/s` live, `26.5 GiB`) · [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S, instant `.zrk` KV) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
 
 ### Same-Machine M5 Max Speed Ladder vs. `llama.cpp 1.2.0` (Cohort 1: `ofetch`, `fastapi`, `obsidian`)
 
@@ -26,7 +26,7 @@
 | **`muse-metal` v2b** *(`to=self` `--think-alpha 0.05`)* | **`3/3`** | `4,403/4,403` | `57m 04s` | `61.1 t/s` | `1.78×` wall · `1.71×` dec |
 | **`muse-metal` v4** *(`Tree N=16` + `8.16 KiB` Union GQA-FA + `0.0h` V-Skip + DFlash-2 v2)* | `2/3` *(7/9 across C1–C3!)* | `4,401/4,403` (`99.95%`) | **`53m 00s`** | **`69.3 t/s`** *(72.3 t/s C1–C3)* | **`1.92×` wall · `1.94×` dec** |
 
-> **Holdout generalization (`muse-metal` v4 bare, zero orchestration):** **`10/13` (`76.9%`) Official Docker Binary Pass@1** across Cohorts 1–4 (**`8,386/8,393` = `99.92%` tests, `6,880/6,880` P2P = `0` regressions**), including a **`3/3` clean sweep on Cohort 3** (`bandit` `77.6 t/s`, `happy-dom` `75.0 t/s`, `httpx` `68.6 t/s`) and **`3/4` on Cohort 4** (`ipython` `74.5 t/s`, `etree` `74.7 t/s`, `mnamer` `79.2 t/s`, `superjson` `78/80` near-miss).
+> **Holdout generalization (`muse-metal` v4 bare, zero orchestration):** **`10/13` (`76.9%`) Official Docker Binary Pass@1** across Cohorts 1–4 (**`8,386/8,393` = `99.92%` tests: `614/621` F2P + `7,772/7,772` P2P = `0` regressions**), including a **`3/3` clean sweep on Cohort 3** (`bandit` `77.6 t/s`, `happy-dom` `75.0 t/s`, `httpx` `68.6 t/s`) and **`3/4` on Cohort 4** (`ipython` `74.5 t/s`, `etree` `74.7 t/s`, `mnamer` `79.2 t/s`, `superjson` `78/80` near-miss).
 
 ---
 
@@ -36,7 +36,7 @@
 |---:|---|---|
 | **1** | **`Q8_HYBRID` mixed 8-bit weights** (`20.94 GiB`) | Keeps all 13 Global NoPE layers + all 52 attn/gate/norms/`lm_head` at `Q8_0`, local SWA FFN at `Q5_0`/`Q4_K` (`-31 GiB` vs BF16, `100%` Cohort 1 parity) |
 | **2** | **Native Metal 4 `FP16×FP16 → FP32` `matmul2d`** (`sa = 8 KiB`, direct `device half *` L1/L2) | Zero `sb` shmem occupancy cliff (`NRB=64` prefill / `NRB=16` verify); `M=16` verify = `68.8 ms` vs `60.6 ms` `M=1` DRAM floor (`+6.85 ms` for 16 tokens!) |
-| **3** | **Dynamic `Tree N=16` Speculative Verification inside `M=16`** (`draft_tree` + `k_compact_tree_kv`) | Packs a 16-node speculative tree into the exact `M=16` verify budget (`0%` extra verify cost) via `tree_depth[16]` & `tree_mask[16]`; slashes `to=self` lenient fallback from `~70% → 4.3%` (`95.7%` pure exact draws) |
+| **3** | **Dynamic `Tree N=16` Speculative Verification inside `M=16`** (`draft_tree` + `k_compact_tree_kv`) | Packs a 16-node speculative tree into the exact `M=16` verify budget (`0%` extra verify cost) via `tree_depth[16]` & `tree_mask[16]`; slashes `to=self` lenient fallback from `~70% → 9.2%` inside `<think>` (`3.7%` of all C1–C4 tokens = `96.3%` pure exact draws) |
 | **4** | **`8.16 KiB` Shmem Union GQA-FA + Exact IEEE-754 `0.0h` `V`-Skip** (`k_sdpa_gqa_splitk`) | Pre-scaled `half Q` in `A_QH`, aliased `ss`/`sp`, reverse-block sweep skipping `V` loads whenever `half(exp(score - m_new)) == 0.0h`; **`131K` verify `84.94 ms` (`10.08×` vs Serial)** |
 | **5** | **`-157` GPU Barriers + `Q4_K` `half4` FMA + Smart `n_splits`** | `104×` fused sandwich norms (`k_rmsnorm_res_pair`), `52×` fused SDPA `half4` output, fused LM-head `logit_scale`+`softcap` in `cT` registers, `8×` less SWA scratch |
 | **6** | **DFlash-2 v2 (`FP16×FP16` NA + GQA-8 Split-K + SWA-Tail `skip_prefill`)** | `-272` net LOC; real `114.5K`-ctx coding+`<think>` A/B vs v2b: prefill `476 → 508 t/s` (`-14.9s`), decode **`35.4 → 41.7 t/s` (`+17.8%`, `-4.79 ms/round`)** |
@@ -81,5 +81,5 @@ src/tokenizer.rs    Native BPE tokenizer + unicode_tables.rs
 ## Companion Repos & References
 
 - **Write-up:** [Muse on Metal 4: Roofline Math From 35.7 to 69.3 tok/s](https://dj.kz/posts/muse-metal-dense-30b-roofline/)
-- **[`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal)** — Pure Rust + Metal 4 engine for Qwen4-35B-A3B (`3/3` C1, `89/139 t/s`, `1.61×` @ `82K`, `26.5 GiB`)
+- **[`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal)** — Pure Rust + Metal 4 engine for Qwen4-35B-A3B (`3/3` C1, `89–96 t/s` live / `139` greedy, `1.61×` @ `82K` vs. no-draft, `26.5 GiB`)
 - **[`djkz/inkarus`](https://github.com/djkz/inkarus)** — Shared Rust harness, `onto-oracle`, and Black-Box QA
