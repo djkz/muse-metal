@@ -1,0 +1,6 @@
+/target/
+*.log
+.DS_Store
+.venv/
+__pycache__/
+verify_parity.py

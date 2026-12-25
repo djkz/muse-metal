@@ -1,0 +1,18 @@
+[package]
+name = "muse-metal"
+version = "0.1.0"
+edition = "2021"
+description = "Hand-fused Rust + Metal 4 inference engine for Muse-Glimmer-1.5-30B (Q8_HYBRID + Tree N=16 DFlash-2 + 8.16 KiB Union GQA-FA + 1M lazy KV)"
+
+[dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
