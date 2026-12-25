@@ -1,6 +1,6 @@
-# muse-metal · Muse-Glimmer-1.5-30B (`v4`, Rust + Metal 4)
+# muse-metal · Pick this for coding accuracy
 
-**7/9 (77.8%) DeepSWE bare · 70–78 tok/s (1.92× vs. `llama.cpp`) · 25 GiB · 1M KV**
+**1.92× faster than `llama.cpp` (`70–78 t/s` vs. `35.7 t/s`) · 7/9 (77.8%) DeepSWE bare · 25 GiB · 1M KV**
 
 | Engine | DeepSWE (9 repos) | Score | Speed | RAM |
 |---|---|---:|---:|---:|
@@ -9,9 +9,9 @@
 | [`qwen4-metal` v4](https://github.com/djkz/qwen4-metal) | 🟩 🟥 🟥 🟥 🟨 🟩 · · · | 2/6 | **86–90 t/s** | 27 GiB |
 | [`erisinky` 4L](https://github.com/djkz/erisinky) *(bare)* | 🟩 🟥 🟥 · · · 🟨 🟨 · | 1/3 | 95→53 t/s | 25 GiB |
 
-`🟩` BIN=1 pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *ofetch, fastapi, obsidian, textual, prom, dynamo, bandit, happydom, httpx*
+`🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *ofetch, fastapi, obsidian, textual, prom, dynamo, bandit, happydom, httpx*
 
-> **Metal 4 Engine Family:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) · [`djkz/erisinky`](https://github.com/djkz/erisinky) · [`djkz/inkarus`](https://github.com/djkz/inkarus)
+> **Which engine should I pick?** **Accuracy:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`7/9` DeepSWE, `70–78 t/s`) · **Speed @ 100K+:** [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`82–90 t/s` flat) · **KV Memory:** [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S) · **Harness:** [`djkz/inkarus`](https://github.com/djkz/inkarus)
 
 ### Same-Machine M5 Max Speed Ladder vs. `llama.cpp 1.2.0` (Cohort 1: `ofetch`, `fastapi`, `obsidian`)
 
