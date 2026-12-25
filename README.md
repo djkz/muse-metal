@@ -2,15 +2,17 @@
 
 **1.92× faster than `llama.cpp` (`70 t/s` avg · `78 t/s` peak vs. `35.7 t/s`) · 7/9 (77.8%) DeepSWE bare · 25 GiB · 1M KV**
 
-| Engine | DeepSWE (9 repos) | Score | Avg / Peak Speed | RAM |
-|---|---|---:|---:|---:|
-| **`muse-metal` v4** *(this repo)* | 🟩 🟨 🟩 🟩 🟩 🟨 🟩 🟩 🟩 | **7/9** | **70 / 78 t/s** (1.92×) | 25 GiB |
-| [`qwen4-metal` v4](https://github.com/djkz/qwen4-metal) | 🟩 🟥 🟥 🟥 🟨 🟩 · · · | 2/6 | **82 / 106 t/s** | 27 GiB |
-| [`erisinky` 4L](https://github.com/djkz/erisinky) *(bare)* | 🟩 🟥 🟥 · · · 🟨 🟨 · | 1/5 | 66 / 117 t/s | 25 GiB |
+| Engine | DeepSWE (9 repos) | Score | C1 Clock | Avg / Peak Speed | RAM |
+|---|---|---:|---:|---:|---:|
+| **`muse-metal` v4** *(this repo)* | 🟩 🟨 🟩 🟩 🟩 🟨 🟩 🟩 🟩 | **7/9** | **53m 00s** | **70 / 78 t/s** (1.92×) | 25 GiB |
+| [`qwen4-metal` v4](https://github.com/djkz/qwen4-metal) | 🟩 🟨 🟩 · · · · · · | 2/3 | **49m 22s** | **87 / 106 t/s** | 27 GiB |
+| [`erisinky` 4L](https://github.com/djkz/erisinky) *(bare)* | 🟩 🟥 🟥 · · · 🟨 🟨 · | 1/5 | — | 66 / 117 t/s | 25 GiB |
 
 `🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *ofetch, fastapi, obsidian, textual, prom, dynamo, bandit, happydom, httpx*
 
-> **Metal 4 Engines:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`7/9` DeepSWE, `70–78 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`82–106 t/s`) · [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S, `53–117 t/s`) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
+> **Wall-clock parity:** Despite lower raw `tok/s`, 30B dense `muse-metal` finishes Cohort 1 in **`53m 00s`** vs. `qwen4-metal`'s **`49m 22s`** (and is faster end-to-end on `ofetch` `10m 38s vs. 12m 13s` and `fastapi` `15m 21s vs. 20m 01s`) because Muse solves the same repos with **`36%` fewer tokens** (`133.8K` vs. `208.8K`).
+
+> **Metal 4 Engines:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`7/9` DeepSWE, `70–78 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`87–106 t/s`) · [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S, `53–117 t/s`) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
 
 ### Same-Machine M5 Max Speed Ladder vs. `llama.cpp 1.2.0` (Cohort 1: `ofetch`, `fastapi`, `obsidian`)
 
@@ -77,5 +79,5 @@ src/tokenizer.rs    Native BPE tokenizer + unicode_tables.rs
 ## Companion Repos & References
 
 - **Write-up:** [Muse on Metal 4: Roofline Math From 35.7 to 69.3 tok/s](https://dj.kz/posts/muse-metal-dense-30b-roofline/)
-- **[`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal)** — Pure Rust + Metal 4 engine for Qwen4-35B-A3B (`82/106 t/s`, flat to `210K`)
+- **[`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal)** — Pure Rust + Metal 4 engine for Qwen4-35B-A3B (`87/106 t/s`, `49m` C1, flat to `210K`)
 - **[`djkz/inkarus`](https://github.com/djkz/inkarus)** — Shared Rust harness, `onto-oracle`, and Black-Box QA
