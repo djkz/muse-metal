@@ -456,12 +456,12 @@ fn handle_generate(
                         gen.push(dt);
                         think_state.feed(dt, tok);
                         if was_lenient { think_lenient_hits += 1; }
-                        commit_path.push(node_idx);
                         if stop_tokens.contains(&dt) {
                             finish_reason = "stop";
                             stopped = true;
                             break;
                         }
+                        commit_path.push(node_idx);
                     } else {
                         break;
                     }
