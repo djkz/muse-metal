@@ -1,17 +1,17 @@
-# muse-metal · Pure Rust + Metal 4 Engine for Muse-Glimmer-1.5-30B (`v4`)
+# muse-metal · Muse-Glimmer-1.5-30B (`v4`, Rust + Metal 4)
 
-**7/9 (77.8%) DeepSWE bare · 70–78 tok/s (1.92× faster wall clock vs. `llama.cpp`) · 25 GiB · 1M native KV**
+**7/9 (77.8%) DeepSWE bare · 70–78 tok/s (1.92× vs. `llama.cpp`) · 25 GiB · 1M KV**
 
-Hand-fused Rust + Metal 4 (`mpp::tensor_ops::matmul2d`) engine for **Muse-Glimmer-1.5-30B** (30B dense, 39 SWA-2048 + 13 Global NoPE, `Q8_HYBRID` `20.94 GiB` + `2.76 GiB` DFlash-2, `Tree N=16`) on Apple Silicon with zero `--ctx` caps.
+| Engine | DeepSWE (9 repos) | Score | Speed | RAM |
+|---|---|---:|---:|---:|
+| **`muse-metal` v4** *(this repo)* | 🟩 🟨 🟩 🟩 🟩 🟨 🟩 🟩 🟩 | **7/9** | **70–78 t/s** (1.92×) | 25 GiB |
+| `llama.cpp 1.2.0` *(same `Q8_HYBRID`)* | 🟩 🟩 🟨 · · · · · · | 2/3 | 35.7 t/s | 25 GiB |
+| [`qwen4-metal` v4](https://github.com/djkz/qwen4-metal) | 🟩 🟥 🟥 🟥 🟨 🟩 · · · | 2/6 | **86–90 t/s** | 27 GiB |
+| [`erisinky` 4L](https://github.com/djkz/erisinky) *(bare)* | 🟩 🟥 🟥 · · · 🟨 🟨 · | 1/3 | 95→53 t/s | 25 GiB |
 
-| Engine | DeepSWE (Official Docker) | Speed | RAM |
-|---|---|---:|---:|
-| **`muse-metal` v4 (`Q8_HYBRID`, Tree-16, this repo)** | **7/9 (77.8%)** bare (2 misses at 95%, 92%) | **70–78 t/s** (1.92× wall) | 25 GiB |
-| `llama.cpp 1.2.0` (same `Q8_HYBRID` ref) | 2/3 (`4,402/4,403` tests) | 35.7 t/s | 25 GiB |
-| [`qwen4-metal` v4](https://github.com/djkz/qwen4-metal) (`K=3`, `1M`) | 3/3 (v2/v3 parity) · 2/6 on 6-repo v4 gate | **86–90 t/s** (flat 210K) | 27 GiB |
-| [`erisinky` 4L](https://github.com/djkz/erisinky) (Inkling bare) | 1/3 (`ofetch` 100%, `bandit`/`happydom` 100%w) | 95→53 t/s | 25 GiB |
+`🟩` BIN=1 pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *ofetch, fastapi, obsidian, textual, prom, dynamo, bandit, happydom, httpx*
 
-> **Apple Silicon Metal 4 Engine Family:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) *(30B Dense — this repo)* · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) *(35B-A3B Hybrid GDN+QSA)* · [`djkz/erisinky`](https://github.com/djkz/erisinky) *(26B/3.4B Looped NoPE)* · [`djkz/inkarus`](https://github.com/djkz/inkarus) *(Harness, Oracle & Black-Box QA)*
+> **Metal 4 Engine Family:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) · [`djkz/erisinky`](https://github.com/djkz/erisinky) · [`djkz/inkarus`](https://github.com/djkz/inkarus)
 
 ### Same-Machine M5 Max Speed Ladder vs. `llama.cpp 1.2.0` (Cohort 1: `ofetch`, `fastapi`, `obsidian`)
 
