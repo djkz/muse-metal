@@ -169,6 +169,29 @@ pub struct DFlash2 {
     pub target_layers: Vec<usize>,
     pub injected_pos: usize,
     max_written_pos: usize,
+    min_valid_pos: usize,
+}
+
+#[derive(Default)]
+pub struct DraftCheckpoint {
+    pub injected_pos: usize,
+    pub max_written_pos: usize,
+    pub min_valid_pos: usize,
+    kv_buf: Option<Buf>,
+}
+
+impl DraftCheckpoint {
+    pub fn clear(&mut self) {
+        self.injected_pos = 0;
+        self.max_written_pos = 0;
+        self.min_valid_pos = 0;
+    }
+    pub fn can_rewind(&self, new_pos: usize, swa: usize, swa_cap: usize) -> bool {
+        if self.kv_buf.is_none() || new_pos == 0 || new_pos > self.injected_pos { return false; }
+        let oldest_req = new_pos.saturating_sub(swa - 1);
+        let oldest_kept = self.max_written_pos.saturating_sub(swa_cap).max(self.min_valid_pos);
+        oldest_req >= oldest_kept
+    }
 }
 
 /// 16-node dynamic speculative tree built from ONE Pass-1 DFlash-2 forward pass.
@@ -180,7 +203,7 @@ pub struct DraftTree {
 }
 
 impl DFlash2 {
-    pub fn load(path: &str, target_n_vocab: usize) -> std::io::Result<Self> {
+    pub fn load(path: &str, target_n_vocab: usize, shared_gpu: Option<&Gpu>) -> std::io::Result<Self> {
         let t0 = Instant::now();
         let gguf = Gguf::open(path)?;
         let n_layer = gguf.u("dflash.block_count") as usize;
@@ -297,7 +320,10 @@ impl DFlash2 {
         let total_floats = (sdpa_scratch + sdpa_scratch_floats) as usize;
         let arena = Arena { h, norm, dyn_c, conv, q, k, v, sdpa, tmp, ffg, ffu, gate, half_buf, sdpa_scratch, total_floats };
 
-        let gpu = Gpu::new(DF_KERNEL_SRC, DF_KERNELS);
+        let gpu = match shared_gpu {
+            Some(parent) => Gpu::with_shared_queue(parent, DF_KERNEL_SRC, DF_KERNELS),
+            None => Gpu::new(DF_KERNEL_SRC, DF_KERNELS),
+        };
         let w_buf = gpu.buffer_nocopy(gguf.map, gguf.map_len);
         let pb_buf = gpu.buffer_with(&pb);
         let a_buf = gpu.buffer(arena.total_floats * 4);
@@ -308,6 +334,7 @@ impl DFlash2 {
         let toks_buf = gpu.buffer(block_size * 4);
         let topk_ids_buf = gpu.buffer(n_draft * selector_top_k * 4);
         let topk_vals_buf = gpu.buffer(n_draft * selector_top_k * 4);
+        gpu.set_resident(&[&w_buf, &pb_buf, &a_buf, &kv_buf, &logits_buf, &toks_buf, &topk_ids_buf, &topk_vals_buf]);
 
         let p_embed = gpu.pso("k_df_embed");
         let p_rmsnorm = gpu.pso("k_df_rmsnorm");
@@ -346,24 +373,25 @@ impl DFlash2 {
             arena, layers, fc, enc_norm_off, out_norm_off, sel_hidden, sel_prev, sel_next,
             n_layer, e, ff, nh, nkv, hd, swa, swa_cap, block_size, conv_kernel, conv_group,
             selector_rank, selector_top_k, causal, rope_theta, rms_eps, logit_scale, softcap, softcap_post,
-            mask_token_id, n_vocab: target_n_vocab, target_layers, injected_pos: 0, max_written_pos: 0,
+            mask_token_id, n_vocab: target_n_vocab, target_layers, injected_pos: 0, max_written_pos: 0, min_valid_pos: 0,
         })
     }
 
     pub fn reset(&mut self) {
         self.injected_pos = 0;
         self.max_written_pos = 0;
+        self.min_valid_pos = 0;
     }
 
     pub fn can_rewind(&self, new_pos: usize) -> bool {
         if new_pos > self.injected_pos { return false; }
         let oldest_req = new_pos.saturating_sub(self.swa - 1);
-        let oldest_kept = self.max_written_pos.saturating_sub(self.swa_cap);
+        let oldest_kept = self.max_written_pos.saturating_sub(self.swa_cap).max(self.min_valid_pos);
         oldest_req >= oldest_kept
     }
 
     pub fn rewind(&mut self, new_pos: usize) {
-        assert!(self.can_rewind(new_pos), "unsafe DFlash2 rewind to {new_pos} (pos={}, max_written={})", self.injected_pos, self.max_written_pos);
+        assert!(self.can_rewind(new_pos), "unsafe DFlash2 rewind to {new_pos} (pos={}, max_written={}, min_valid={})", self.injected_pos, self.max_written_pos, self.min_valid_pos);
         self.injected_pos = new_pos;
     }
 
@@ -371,6 +399,25 @@ impl DFlash2 {
     pub fn skip_prefill(&mut self, n_tokens: usize) {
         self.injected_pos += n_tokens;
         self.max_written_pos = self.max_written_pos.max(self.injected_pos);
+        self.min_valid_pos = self.injected_pos;
+    }
+
+    pub fn save_checkpoint(&self, ckpt: &mut DraftCheckpoint) {
+        let len = self.kv_buf.length();
+        let dst = ckpt.kv_buf.get_or_insert_with(|| self.gpu.buffer(len));
+        self.gpu.blit_copies(&[(&self.kv_buf, 0, dst, 0, len)], "dflash2_save_ckpt");
+        ckpt.injected_pos = self.injected_pos;
+        ckpt.max_written_pos = self.max_written_pos;
+        ckpt.min_valid_pos = self.min_valid_pos;
+    }
+
+    pub fn restore_checkpoint(&mut self, ckpt: &DraftCheckpoint) {
+        let len = self.kv_buf.length();
+        let src = ckpt.kv_buf.as_ref().expect("empty DraftCheckpoint");
+        self.gpu.blit_copies(&[(src, 0, &self.kv_buf, 0, len)], "dflash2_restore_ckpt");
+        self.injected_pos = ckpt.injected_pos;
+        self.max_written_pos = ckpt.max_written_pos;
+        self.min_valid_pos = ckpt.min_valid_pos;
     }
 
     #[inline]

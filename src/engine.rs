@@ -157,6 +157,26 @@ const A_HALF: u32 = A_SPLIT + ((MAX_BATCH / 2) * NKV * SPLITS * 32 * (HD + 4)) a
 const A_QH: u32 = A_HALF + ((MAX_BATCH * FF) / 2) as u32;                               // [NKV, MAX_BATCH, 16, HD] pre-scaled half Q for 8 KiB GQA-FA!
 const A_TOTAL: usize = (A_QH + ((MAX_BATCH * Q_DIM) / 2) as u32) as usize;
 
+#[derive(Default)]
+pub struct MusePromptCheckpoint {
+    pub pos: usize,
+    pub max_written_pos: usize,
+    swa_kv: Option<Buf>,
+}
+
+impl MusePromptCheckpoint {
+    pub fn clear(&mut self) {
+        self.pos = 0;
+        self.max_written_pos = 0;
+    }
+    pub fn can_rewind(&self, new_pos: usize) -> bool {
+        if self.swa_kv.is_none() || new_pos == 0 || new_pos > self.pos { return false; }
+        let oldest_req = new_pos.saturating_sub(SWA - 1);
+        let oldest_kept = self.max_written_pos.saturating_sub(SWA_CAP);
+        oldest_req >= oldest_kept
+    }
+}
+
 pub struct MuseEngine {
     // Drop safety: Metal buffers referencing mmap MUST drop before `gguf` unmaps it!
     pub w_buf: Buf,
@@ -299,6 +319,8 @@ impl MuseEngine {
         let logits_buf = gpu.buffer(MAX_VERIFY * n_vocab * 4);
         let toks_buf = gpu.buffer(MAX_BATCH * 4);
         let tap_buf = gpu.buffer(DFLASH_TAPS.len() * MAX_BATCH * E * 4);
+        // Pin ONLY fixed resident buffers (NEVER lazy 13.1 GiB 1M kv_buf!)
+        gpu.set_resident(&[&w_buf, &pb_buf, &a_buf, &logits_buf, &toks_buf, &tap_buf]);
 
         let p_embed = gpu.pso("k_embed_batch");
         let p_rmsnorm = gpu.pso("k_rmsnorm_batch");
@@ -380,6 +402,51 @@ impl MuseEngine {
         );
         self.pos = new_pos;
         self.valid_logits = 0;
+    }
+
+    /// GPU-blitted Turn-Start Checkpoint of ONLY the 39 SWA-2048 ring slabs (~99.94 MiB, ~0.2ms blit!).
+    /// The 13 Global NoPE layers are linear [0..pos) and never overwrite positions < ckpt.pos during generation.
+    pub fn save_checkpoint(&self, ckpt: &mut MusePromptCheckpoint) {
+        let mut total_bytes = 0usize;
+        for l in &self.layers {
+            if l.is_swa {
+                total_bytes += 2 * (l.kv_stride as usize) * KV_DIM * 2;
+            }
+        }
+        let dst = ckpt.swa_kv.get_or_insert_with(|| self.gpu.buffer(total_bytes));
+        let mut copies = Vec::with_capacity(self.layers.len());
+        let mut dst_off = 0usize;
+        for l in &self.layers {
+            if l.is_swa {
+                let src_off = (l.kv_off_halves as usize) * 2;
+                let sz = 2 * (l.kv_stride as usize) * KV_DIM * 2;
+                copies.push((&self.kv_buf, src_off, &*dst, dst_off, sz));
+                dst_off += sz;
+            }
+        }
+        self.gpu.blit_copies(&copies, "muse_save_ckpt");
+        ckpt.pos = self.pos;
+        ckpt.max_written_pos = self.max_written_pos;
+    }
+
+    pub fn restore_checkpoint(&mut self, ckpt: &MusePromptCheckpoint) {
+        assert!(ckpt.pos <= self.pos, "cannot restore checkpoint pos {} > live pos {}", ckpt.pos, self.pos);
+        let src = ckpt.swa_kv.as_ref().expect("empty MusePromptCheckpoint");
+        let mut copies = Vec::with_capacity(self.layers.len());
+        let mut src_off = 0usize;
+        for l in &self.layers {
+            if l.is_swa {
+                let dst_off = (l.kv_off_halves as usize) * 2;
+                let sz = 2 * (l.kv_stride as usize) * KV_DIM * 2;
+                copies.push((src, src_off, &self.kv_buf, dst_off, sz));
+                src_off += sz;
+            }
+        }
+        self.gpu.blit_copies(&copies, "muse_restore_ckpt");
+        self.pos = ckpt.pos;
+        self.max_written_pos = ckpt.max_written_pos;
+        self.valid_logits = 0;
+        self.valid_taps = 0;
     }
 
     #[inline]

@@ -7,8 +7,8 @@
 //!                        -> {"tokens":[...],"prompt_tokens":...,"cached_tokens":...,"completion_tokens":...,
 //!                            "prefill_ms":...,"decode_ms":...,"rounds":...,"mean_acc":...,"finish_reason":"..."}
 
-use crate::dflash2::DFlash2;
-use crate::engine::{self, MuseEngine};
+use crate::dflash2::{DFlash2, DraftCheckpoint};
+use crate::engine::{self, MuseEngine, MusePromptCheckpoint};
 use crate::tokenizer::Tokenizer;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -213,10 +213,13 @@ pub fn serve(eng: &mut MuseEngine, mut df: Option<DFlash2>, port: u16, think_alp
     );
 
     let mut cached_tokens: Vec<u32> = Vec::new();
+    let mut ckpt_tokens: Vec<u32> = Vec::new();
+    let mut eng_ckpt = MusePromptCheckpoint::default();
+    let mut df_ckpt = DraftCheckpoint::default();
 
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue; };
-        let _ = handle_conn(stream, eng, &mut df, &tok, &mut cached_tokens, think_alpha);
+        let _ = handle_conn(stream, eng, &mut df, &tok, &mut cached_tokens, &mut ckpt_tokens, &mut eng_ckpt, &mut df_ckpt, think_alpha);
     }
 }
 
@@ -226,6 +229,9 @@ fn handle_conn(
     df: &mut Option<DFlash2>,
     tok: &Tokenizer,
     cached_tokens: &mut Vec<u32>,
+    ckpt_tokens: &mut Vec<u32>,
+    eng_ckpt: &mut MusePromptCheckpoint,
+    df_ckpt: &mut DraftCheckpoint,
     think_alpha: f32,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -278,7 +284,7 @@ fn handle_conn(
             write_resp(&mut stream, 200, &out)
         }
         ("POST", "/generate") => {
-            let resp = handle_generate(&body_str, eng, df, tok, cached_tokens, think_alpha);
+            let resp = handle_generate(&body_str, eng, df, tok, cached_tokens, ckpt_tokens, eng_ckpt, df_ckpt, think_alpha);
             write_resp(&mut stream, 200, &resp)
         }
         _ => write_resp(&mut stream, 404, r#"{"error":"not found"}"#),
@@ -291,6 +297,9 @@ fn handle_generate(
     df: &mut Option<DFlash2>,
     tok: &Tokenizer,
     cached_tokens: &mut Vec<u32>,
+    ckpt_tokens: &mut Vec<u32>,
+    eng_ckpt: &mut MusePromptCheckpoint,
+    df_ckpt: &mut DraftCheckpoint,
     think_alpha: f32,
 ) -> String {
     let prompt = json_get_u32_array(body, "tokens").unwrap_or_default();
@@ -315,26 +324,54 @@ fn handle_generate(
 
     let max_gen = max_tokens.min(eng.max_ctx.saturating_sub(prompt.len()));
 
-    // Exact prefix KV + DFlash2 cache check (respecting SWA rewind invariant!)
-    let mut lcp = 0usize;
-    let max_lcp = cached_tokens.len().min(prompt.len().saturating_sub(1));
-    while lcp < max_lcp && cached_tokens[lcp] == prompt[lcp] {
-        lcp += 1;
+    // Exact prefix KV + DFlash2 cache check with 0.5ms GPU-blitted Turn-Start Checkpoint fallback
+    // (prevents 88s-502s cold KV flushes whenever Jinja re-rendering diverges past SWA_CAP-SWA=513!).
+    let mut lcp_cur = 0usize;
+    let max_lcp_cur = cached_tokens.len().min(prompt.len().saturating_sub(1));
+    while lcp_cur < max_lcp_cur && cached_tokens[lcp_cur] == prompt[lcp_cur] {
+        lcp_cur += 1;
     }
-    let can_reuse = lcp > 0
-        && eng.can_rewind(lcp)
-        && df.as_ref().map_or(true, |d| d.can_rewind(lcp));
+    let can_reuse_cur = lcp_cur > 0
+        && eng.can_rewind(lcp_cur)
+        && df.as_ref().map_or(true, |d| d.can_rewind(lcp_cur));
+
+    let mut lcp_ckpt = 0usize;
+    let max_lcp_ckpt = ckpt_tokens.len().min(prompt.len().saturating_sub(1));
+    while lcp_ckpt < max_lcp_ckpt && ckpt_tokens[lcp_ckpt] == prompt[lcp_ckpt] {
+        lcp_ckpt += 1;
+    }
+    // Global NoPE layers are linear [0..pos) and intact at [0..eng_ckpt.pos) iff ckpt_tokens is a prefix of cached_tokens!
+    let ckpt_prefix_intact = !ckpt_tokens.is_empty()
+        && eng_ckpt.pos == ckpt_tokens.len()
+        && eng_ckpt.pos <= eng.pos
+        && cached_tokens.len() >= ckpt_tokens.len()
+        && cached_tokens[..ckpt_tokens.len()] == ckpt_tokens[..];
+    let can_reuse_ckpt = ckpt_prefix_intact
+        && lcp_ckpt > 0
+        && eng_ckpt.can_rewind(lcp_ckpt)
+        && df.as_ref().map_or(true, |d| df_ckpt.can_rewind(lcp_ckpt, d.swa, d.swa_cap));
 
     let t_pre = Instant::now();
-    let start_idx = if can_reuse {
-        eng.rewind(lcp);
-        if let Some(d) = df.as_mut() { d.rewind(lcp); }
-        cached_tokens.truncate(lcp);
-        lcp
+    let start_idx = if can_reuse_cur && (!can_reuse_ckpt || lcp_cur >= lcp_ckpt) {
+        eng.rewind(lcp_cur);
+        if let Some(d) = df.as_mut() { d.rewind(lcp_cur); }
+        cached_tokens.truncate(lcp_cur);
+        lcp_cur
+    } else if can_reuse_ckpt {
+        eng.restore_checkpoint(eng_ckpt);
+        if let Some(d) = df.as_mut() { d.restore_checkpoint(df_ckpt); }
+        eng.rewind(lcp_ckpt);
+        if let Some(d) = df.as_mut() { d.rewind(lcp_ckpt); }
+        cached_tokens.clear();
+        cached_tokens.extend_from_slice(&ckpt_tokens[..lcp_ckpt]);
+        lcp_ckpt
     } else {
         eng.reset();
         if let Some(d) = df.as_mut() { d.reset(); }
         cached_tokens.clear();
+        ckpt_tokens.clear();
+        eng_ckpt.clear();
+        df_ckpt.clear();
         0
     };
 
@@ -357,6 +394,11 @@ fn handle_generate(
         p_off = end;
     }
     cached_tokens.extend_from_slice(&prompt[start_idx..]);
+    // Save 0.5ms Turn-Start Checkpoint right after prompt prefill so long generations (>513 tok) never flush KV!
+    eng.save_checkpoint(eng_ckpt);
+    if let Some(d) = df.as_ref() { d.save_checkpoint(df_ckpt); }
+    ckpt_tokens.clear();
+    ckpt_tokens.extend_from_slice(&prompt);
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 
     let mut rng = Rng::new(seed);
@@ -528,7 +570,7 @@ fn handle_generate(
     let dec_tps = if decode_ms > 0.0 { gen.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
     eprintln!(
         "[muse-metal req] prompt={} (cached={}) prefill={:.1}ms | gen={} decode={:.1}ms ({:.1} tok/s) rounds={} mean_acc={:.2} lenient={} stop={}",
-        prompt.len(), if can_reuse { lcp } else { 0 }, prefill_ms,
+        prompt.len(), start_idx, prefill_ms,
         gen.len(), decode_ms, dec_tps, rounds, mean_acc, think_lenient_hits, finish_reason
     );
 
@@ -541,7 +583,7 @@ fn handle_generate(
     out.push_str(&format!(
         r#"],"prompt_tokens":{},"cached_tokens":{},"completion_tokens":{},"prefill_ms":{:.2},"decode_ms":{:.2},"rounds":{},"mean_acc":{:.3},"finish_reason":"{}"}}"#,
         prompt.len(),
-        if can_reuse { lcp } else { 0 },
+        start_idx,
         gen.len(),
         prefill_ms,
         decode_ms,
