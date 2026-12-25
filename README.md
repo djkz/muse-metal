@@ -77,7 +77,6 @@ src/tokenizer.rs    Native BPE tokenizer + unicode_tables.rs
 
 ## Companion Repos & References
 
-- **[`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal)** — Pure Rust + Metal 4 engine for **Qwen4-35B-A3B** (30 GDN + 10 QSA + CPU-mmap PLE, `86–90 t/s` flat to `210K`)
-- **[`djkz/erisinky`](https://github.com/djkz/erisinky)** — Pure Rust + Metal 4 engine for **Inkling-2-Mini** (`4L` VarLoop, `95→53 t/s`, `<95K` reasoning/math)
-- **[`djkz/inkarus`](https://github.com/djkz/inkarus)** — Shared Rust harness + optional Brain Plugins (`onto-oracle`, 7-Skeptic Sheriff / Black-Box QA)
-- Extended write-ups: [dj.kz](https://dj.kz)
+- **Write-up:** [Muse on Metal 4: Roofline Math From 35.7 to 69.3 tok/s](https://dj.kz/posts/muse-metal-dense-30b-roofline/)
+- **[`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal)** — Pure Rust + Metal 4 engine for Qwen4-35B-A3B (`82/106 t/s`, flat to `210K`)
+- **[`djkz/inkarus`](https://github.com/djkz/inkarus)** — Shared Rust harness, `onto-oracle`, and Black-Box QA
