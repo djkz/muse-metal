@@ -1,17 +1,17 @@
 # muse-metal · Muse-Glimmer-1.5-30B (Rust + Metal 4)
 
-**1.92× faster than `llama.cpp` (`70–78 t/s` vs. `35.7 t/s`) · 7/9 (77.8%) DeepSWE bare · 25 GiB · 1M KV**
+**1.92× faster than `llama.cpp` (`70 t/s` avg · `78 t/s` peak vs. `35.7 t/s`) · 7/9 (77.8%) DeepSWE bare · 25 GiB · 1M KV**
 
-| Engine | DeepSWE (9 repos) | Score | Speed | RAM |
+| Engine | DeepSWE (9 repos) | Score | Avg / Peak Speed | RAM |
 |---|---|---:|---:|---:|
-| **`muse-metal` v4** *(this repo)* | 🟩 🟨 🟩 🟩 🟩 🟨 🟩 🟩 🟩 | **7/9** | **70–78 t/s** (1.92×) | 25 GiB |
-| `llama.cpp 1.2.0` *(same `Q8_HYBRID`)* | 🟩 🟩 🟨 · · · · · · | 2/3 | 35.7 t/s | 25 GiB |
-| [`qwen4-metal` v4](https://github.com/djkz/qwen4-metal) | 🟩 🟥 🟥 🟥 🟨 🟩 · · · | 2/6 | **86–90 t/s** | 27 GiB |
-| [`erisinky` 4L](https://github.com/djkz/erisinky) *(bare)* | 🟩 🟥 🟥 · · · 🟨 🟨 · | 1/3 | 95→53 t/s | 25 GiB |
+| **`muse-metal` v4** *(this repo)* | 🟩 🟨 🟩 🟩 🟩 🟨 🟩 🟩 🟩 | **7/9** | **70 / 78 t/s** (1.92×) | 25 GiB |
+| `llama.cpp 1.2.0` *(same `Q8_HYBRID`)* | 🟩 🟩 🟨 · · · · · · | 2/3 | 35.7 / 53 t/s | 25 GiB |
+| [`qwen4-metal` v4](https://github.com/djkz/qwen4-metal) | 🟩 🟥 🟥 🟥 🟨 🟩 · · · | 2/6 | **82 / 106 t/s** | 27 GiB |
+| [`erisinky` 4L](https://github.com/djkz/erisinky) *(bare)* | 🟩 🟥 🟥 · · · 🟨 🟨 · | 1/5 | 66 / 117 t/s | 25 GiB |
 
 `🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *ofetch, fastapi, obsidian, textual, prom, dynamo, bandit, happydom, httpx*
 
-> **Metal 4 Engines:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`7/9` DeepSWE, `70–78 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`82–90 t/s` @ 133K+) · [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
+> **Metal 4 Engines:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`7/9` DeepSWE, `70–78 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`82–106 t/s`) · [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S, `53–117 t/s`) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
 
 ### Same-Machine M5 Max Speed Ladder vs. `llama.cpp 1.2.0` (Cohort 1: `ofetch`, `fastapi`, `obsidian`)
 
