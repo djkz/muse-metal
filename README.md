@@ -1,26 +1,17 @@
 # muse-metal · Pure Rust + Metal 4 Engine for Muse-Glimmer-1.5-30B (`v4`)
 
-> **Apple Silicon Metal 4 Local Engine Family:**
-> **[`djkz/muse-metal`](https://github.com/djkz/muse-metal)** *(Muse-Glimmer-1.5 30B Dense — this repo)* ·
-> **[`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal)** *(Qwen4-35B-A3B Hybrid GDN+QSA — `86–90 t/s` flat to `210K`)* ·
-> **[`djkz/erisinky`](https://github.com/djkz/erisinky)** *(Inkling-2-Mini 26.4B/3.4B VarLoop — `95→53 t/s`, `<95K` reasoning)* ·
-> **[`djkz/inkarus`](https://github.com/djkz/inkarus)** *(Shared Harness, Ontology Oracle & Black-Box Sheriff/QA)*
+**7/9 (77.8%) DeepSWE bare · 70–78 tok/s (1.92× faster wall clock vs. `llama.cpp`) · 25 GiB · 1M native KV**
 
-Hand-fused **Rust + Metal 4 (`mpp::tensor_ops::matmul2d`)** inference engine for **Muse-Glimmer-1.5-30B** (30B dense, 52 layers: 39 SWA-2048 RoPE + 13 Global NoPE, `Q8_HYBRID` `20.94 GiB` + `2.76 GiB` DFlash-2 speculative drafter) on Apple M5 Max (`48–64 GB`) at full native **`1M` lazy KV** (`1,048,576`, zero `--ctx` caps).
+Hand-fused Rust + Metal 4 (`mpp::tensor_ops::matmul2d`) engine for **Muse-Glimmer-1.5-30B** (30B dense, 39 SWA-2048 + 13 Global NoPE, `Q8_HYBRID` `20.94 GiB` + `2.76 GiB` DFlash-2, `Tree N=16`) on Apple Silicon with zero `--ctx` caps.
 
----
+| Engine | DeepSWE (Official Docker) | Speed | RAM |
+|---|---|---:|---:|
+| **`muse-metal` v4 (`Q8_HYBRID`, Tree-16, this repo)** | **7/9 (77.8%)** bare (2 misses at 95%, 92%) | **70–78 t/s** (1.92× wall) | 25 GiB |
+| `llama.cpp 1.2.0` (same `Q8_HYBRID` ref) | 2/3 (`4,402/4,403` tests) | 35.7 t/s | 25 GiB |
+| [`qwen4-metal` v4](https://github.com/djkz/qwen4-metal) (`K=3`, `1M`) | 3/3 (v2/v3 parity) · 2/6 on 6-repo v4 gate | **86–90 t/s** (flat 210K) | 27 GiB |
+| [`erisinky` 4L](https://github.com/djkz/erisinky) (Inkling bare) | 1/3 (`ofetch` 100%, `bandit`/`happydom` 100%w) | 95→53 t/s | 25 GiB |
 
-## 1. Cross-Engine Visual Scorecard & Performance (Apple M5 Max)
-
-> **Legend:** `🟩` Official Docker Binary Pass (`BIN=1`) · `🟨` Near-miss (`>=80%` `min(F2P%, P2P%)`; `w` = working-tree solved, missed commit) · `🟥` `<80%` or abort · `·` pending.
-> **DeepSWE (9 = Cohort 1 | Cohort 2 | Cohort 3):** `ofetch, fastapi, obsidian | textual, prom, dynamo | bandit, happydom, httpx` · **LiveBench-2 (4):** `coldchain, residue, spatial, table` · **TermBench (3):** `cython, fibsqrt, sched` · **ARC-3 (2):** `vc33, ls20`
-
-| Model / Engine | DeepSWE (9 repos) | LiveBench-2 (4) | TermBench (3) | ARC-3 (2) | Speed | RAM |
-|---|---|---:|---:|---:|---:|---:|
-| **`muse-metal` v4 (`Q8_HYBRID`, Tree-16, this repo)** | **7/9 (77.8%)**<br>C1: 🟩 🟨95 🟩<br>C2: 🟩 🟩 🟨92<br>C3: 🟩 🟩 🟩 | · · · · | · · · | · · | **70→78 t/s**<br>(1.92× wall) | 25 GiB |
-| `llama.cpp 1.2.0` (same `Q8_HYBRID` ref) | **2/3 C1**<br>C1: 🟩 🟩 🟨99 | · · · · | · · · | · · | 35.7 t/s | 25 GiB |
-| [`qwen4-metal` v4](https://github.com/djkz/qwen4-metal) (`K=3`, 1M) | **2/6 C1–C2**<br>C1: 🟩 🟥0 🟥48<br>C2: 🟥0 🟨94 🟩 | · · · · | · · · | · · | 86→90 t/s<br>(flat 210K) | 27 GiB |
-| Frontier (`claude -p`) | pending | · · · · | · · · | · · | cloud API | — |
+> **Apple Silicon Metal 4 Engine Family:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) *(30B Dense — this repo)* · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) *(35B-A3B Hybrid GDN+QSA)* · [`djkz/erisinky`](https://github.com/djkz/erisinky) *(26B/3.4B Looped NoPE)* · [`djkz/inkarus`](https://github.com/djkz/inkarus) *(Harness, Oracle & Black-Box QA)*
 
 ### Same-Machine M5 Max Speed Ladder vs. `llama.cpp 1.2.0` (Cohort 1: `ofetch`, `fastapi`, `obsidian`)
 
