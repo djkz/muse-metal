@@ -1,4 +1,4 @@
-# muse-metal · Pick this for coding accuracy
+# muse-metal · Muse-Glimmer-1.5-30B (Rust + Metal 4)
 
 **1.92× faster than `llama.cpp` (`70–78 t/s` vs. `35.7 t/s`) · 7/9 (77.8%) DeepSWE bare · 25 GiB · 1M KV**
 
@@ -11,7 +11,7 @@
 
 `🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *ofetch, fastapi, obsidian, textual, prom, dynamo, bandit, happydom, httpx*
 
-> **Which engine should I pick?** **Accuracy:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`7/9` DeepSWE, `70–78 t/s`) · **Speed @ 100K+:** [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`82–90 t/s` flat) · **KV Memory:** [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S) · **Harness:** [`djkz/inkarus`](https://github.com/djkz/inkarus)
+> **Metal 4 Engines:** [`djkz/muse-metal`](https://github.com/djkz/muse-metal) (`7/9` DeepSWE, `70–78 t/s`) · [`djkz/qwen4-metal`](https://github.com/djkz/qwen4-metal) (`82–90 t/s` @ 133K+) · [`djkz/erisinky`](https://github.com/djkz/erisinky) (`90.2%` LongMemEval-S) · [`djkz/inkarus`](https://github.com/djkz/inkarus) (harness)
 
 ### Same-Machine M5 Max Speed Ladder vs. `llama.cpp 1.2.0` (Cohort 1: `ofetch`, `fastapi`, `obsidian`)
 
