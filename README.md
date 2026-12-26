@@ -2,13 +2,13 @@
 
 **1.92× faster C1 wall clock than `llama.cpp + DFlash-2` (`69.3 t/s` vs. `35.7 t/s` on C1 · `73.0 / 79.2 t/s` 13-repo avg / peak) · 10/13 (76.9%) DeepSWE bare · 25 GiB · 1M lazy KV**
 
-| Engine | DeepSWE (13 repos · C1–C4) | Score | 13-Repo Clock *(C1)* | Avg / Peak Speed | RAM |
-|---|---|---:|---:|---:|---:|
-| **`muse-metal` v4** *(this repo; `v5` adds 0-flush checkpoints)* | 🟩🟨🟩 \| 🟩🟩🟨 \| 🟩🟩🟩 \| 🟩🟩🟩🟨 | **10/13** *(7/9 C1–C3)* | **222m 34s** *(53m 00s)* | **73.0 / 79.2 t/s** *(1.92× C1 wall)* | 25 GiB |
-| [`qwen4-metal` v5/v6](https://github.com/djkz/qwen4-metal) | 🟩🟩🟩 \| 🟩🟨🟩 \| 🟨🟩🟨 \| 🟨🟩🟨🟨 | **7/13** *(6/9 C1–C3)* | 293m 33s *(57m 20s)* | **92.1 / 100.8 t/s** *(flat to 314K)* | 26.5 GiB |
-| [`erisinky` 4L](https://github.com/djkz/erisinky) *(bare)* | 🟩🟥🟥 \| ··· \| 🟨🟨· \| 🟥··· | 1/6 | — | 66 / 117 t/s | 25 GiB |
+| Engine | DeepSWE (13 · C1–C4) | Score | LB2 (8) | TB2.1 (3) | ARC-3 (2) | 13-Repo Clock *(C1)* | Avg / Peak Speed | RAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`muse-metal` v4/v5** *(this repo)* | 🟩🟨🟩 \| 🟩🟩🟨 \| 🟩🟩🟩 \| 🟩🟩🟩🟨 | **10/13** *(7/9 C1–C3)* | `6/8` (`82.8%`) | **`2/3`** | **`2/14`** | **222m 34s** *(53m 00s)* | **73.0 / 79.2 t/s** *(1.92× C1 wall)* | 25 GiB |
+| [`qwen4-metal` v5/v6](https://github.com/djkz/qwen4-metal) | 🟩🟩🟩 \| 🟩🟨🟩 \| 🟨🟩🟨 \| 🟨🟩🟨🟨 | **7/13** *(6/9 C1–C3)* | **`6/8` (`84.9%`)** | **`2/3`** | `1/14` | 293m 33s *(57m 20s)* | **92.1 / 100.8 t/s** *(flat to 314K)* | 26.5 GiB |
+| [`erisinky` 4L](https://github.com/djkz/erisinky) *(bare)* | 🟩🟥🟥 \| ··· \| 🟨🟨· \| 🟥··· | 1/6 | `0/2`* | — | `1/14` | — | 66 / 117 t/s | 25 GiB |
 
-`🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *C1: ofetch, fastapi, obsidian · C2: textual, prom, dynamo · C3: bandit, happydom, httpx · C4: ipython, etree, mnamer, superjson*
+`🟩` Pass · `🟨` >=80% near-miss · `🟥` <80%/abort · `·` unrun · *DeepSWE C1–C4: ofetch, fastapi, obsidian · textual, prom, dynamo · bandit, happydom, httpx · ipython, etree, mnamer, superjson · Cohort 5 (`muse-metal` v5 vs. `qwen4-metal` v6): 8 native LiveBench-2 tasks (`*erisinky` ran `coldchain` & `residue_limit_v3` only), 3 TerminalBench-2.1 Docker tasks (`cython`, `fibsqrt`, `sched`), 2 ARC-AGI-3 games (`vc33`, `ls20`, 14 lvls).*
 
 > **Why use `muse-metal` instead of `llama.cpp` / Ollama (and how it fits our lineup)?**
 > - **vs. `llama.cpp 1.2.0 + DFlash-2` / Ollama:** **`1.92×` faster wall clock** (`53m 00s` vs. `101m 45s` on Cohort 1) and **`1.94×` faster decode** (`69.3` vs. `35.7 t/s` on Cohort 1; `73.0 / 79.2 t/s` avg / peak across C1–C4) on identical `Muse-Glimmer-1.5-30B` weights, inside **`25 GiB` RAM** with native **`1M` lazy KV** (`v5` adds `0.28 ms` GPU-blitted Turn-Start Checkpoints eliminating `27m 12s` of mid-task cold KV flushes measured across C1–C4 on `v4`).
@@ -25,9 +25,11 @@
 | **`muse-metal` v2** *(Native `FP16×FP16` NA matmul)* | **`3/3`** | `4,403/4,403` | `61m 11s` | `48.2 t/s` | `1.66×` wall · `1.35×` dec |
 | **`muse-metal` v2b** *(`to=self` `--think-alpha 0.05`)* | **`3/3`** | `4,403/4,403` | `57m 04s` | `61.1 t/s` | `1.78×` wall · `1.71×` dec |
 | **`muse-metal` v4** *(`Tree N=16` + `8.16 KiB` Union GQA-FA + `0.0h` V-Skip + DFlash-2 v2)* | `2/3` *(**10/13** C1–C4!)* | `4,401/4,403` (`99.95%`) | **`53m 00s`** | **`69.3 t/s`** *(73.0 t/s all-13)* | **`1.92×` wall · `1.94×` dec** |
-| **`muse-metal` v5** *(current `main`: `0.28 ms` Turn-Start Checkpoint + `MTLResidencySet` + shared queue)* | *inherits v4 math (`6/6` selftest, bit-exact ckpt)* | — | *eliminates `10m 22s` C1 (`27m 12s` C1–C4) cold flushes* | *bit-exact `68.3` vs `1,016.9 ms` ckpt restore* | — |
+| **`muse-metal` v5** *(current `main`: `0.28 ms` Turn-Start Checkpoint + `MTLResidencySet` + shared queue + `min_valid_pos`)* | *C5: `6/8` LB2, `2/3` TB2.1, `2/14` ARC-3 (`6/6` selftest)* | — | *`0` cold flushes across `248` C5 reqs up to `142.8K` ctx* | *`71–85 t/s` live (`162.6` peak LB2; `0.28 ms` ckpt @ `73.1K`)* | — |
 
-> **Holdout generalization (`muse-metal` v4 bare, zero orchestration):** **`10/13` (`76.9%`) Official Docker Binary Pass@1** across Cohorts 1–4 (**`8,386/8,393` = `99.92%` tests: `614/621` F2P + `7,772/7,772` P2P = `0` regressions**), including a **`3/3` clean sweep on Cohort 3** (`bandit` `77.6 t/s`, `happy-dom` `75.0 t/s`, `httpx` `68.6 t/s`) and **`3/4` on Cohort 4** (`ipython` `74.5 t/s`, `etree` `74.7 t/s`, `mnamer` `79.2 t/s`, `superjson` `78/80` near-miss).
+> **Holdout generalization (zero orchestration, post-cohort audited `0` engine smells):**
+> - **DeepSWE C1–C4 (`muse-metal` v4, 13 repos):** **`10/13` (`76.9%`) Official Docker Binary Pass@1** (**`8,386/8,393` = `99.92%` tests: `614/621` F2P + `7,772/7,772` P2P = `0` regressions**), including a **`3/3` sweep on C3** (`bandit` `77.6 t/s`, `happy-dom` `75.0 t/s`, `httpx` `68.6 t/s`) and **`3/4` on C4** (`ipython` `74.5 t/s`, `etree` `74.7 t/s`, `mnamer` `79.2 t/s`, `superjson` `78/80`).
+> - **Cohort 5 (`muse-metal` v5, `0` cold flushes across `248` reqs up to `142.8K` ctx, `3` live Turn-Start Checkpoint restores):** **LiveBench-2 `6/8` (`82.8%` mean)** (`tablereformat` `162.6 t/s`, `spatial`, `catalog_lookup`, `log_triage`, `fix_interval_merge`, `retry` all `100%`; `residue_limit_v3` `57.0%`, `coldchain` `5.2%` [`58.8%` raw, `H=2`]); **TerminalBench-2.1 `2/3`** (`circuit-fibsqrt` `3/3` in `472.9s`, `constraints-scheduling` `3/3` in `80.9s`, `build-cython-ext` `900s` T/O); **ARC-AGI-3 bare `2/14`** (`vc33` **`2/7`** @ `85.4 t/s`, `ls20` `0/7`).
 
 ---
 
