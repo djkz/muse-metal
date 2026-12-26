@@ -24,6 +24,7 @@ fn main() {
     let mut spec_parity: bool = false;
     let mut bench_think: bool = false;
     let mut serve_mode: bool = false;
+    let mut swarm_demo: bool = false;
     let mut port: u16 = 9931;
     let mut think_alpha: f32 = 0.0;
 
@@ -40,6 +41,7 @@ fn main() {
             "--selftest" => { selftest = true; }
             "--spec-parity" => { spec_parity = true; }
             "--bench-think" => { bench_think = true; }
+            "--swarm-demo" => { swarm_demo = true; }
             "--serve" => { serve_mode = true; }
             "--port" => { i += 1; port = args[i].parse().unwrap(); }
             "--think-alpha" => { i += 1; think_alpha = args[i].parse().unwrap(); }
@@ -66,6 +68,10 @@ fn main() {
         let mut df = DFlash2::load(&dp, eng.n_vocab, Some(&eng.gpu)).expect("load dflash2");
         assert_eq!(df.target_layers.as_slice(), &engine::DFLASH_TAPS, "DFlash2 target_layers mismatch");
         run_bench_think(&mut eng, &mut df, think_alpha);
+        return;
+    }
+    if swarm_demo {
+        run_swarm_demo(&mut eng);
         return;
     }
     if serve_mode {
@@ -377,6 +383,36 @@ fn run_selftest(eng: &mut MuseEngine) {
     }
     assert!(max_gqa_diff < 5e-2, "GQA-FA vs Serial SDPA diff too high: {max_gqa_diff}");
     println!("[PASS] 5. GQA-Folded Metal 4 FlashAttention vs Serial SDPA (pos0=256,2050,2104,2112; M=7,16,64): max_diff={max_gqa_diff:.6}");
+
+    // 6. Hydragen Shared-Prefix Swarm (TensorOps + LSE merge) vs Serial Swarm + Elastic slot_ids compaction (B=8 -> 3, pos=2600 > SWA_CAP=2560!)
+    eng.reset();
+    let pre_sw: Vec<u32> = (0..2600usize).map(|k| if k == 0 { 200000 } else { (400 + (k * 29) % 7000) as u32 }).collect();
+    eng.prefill(&pre_sw, 64);
+    let slots_all: Vec<u32> = (0..8).collect();
+    let slots_sub: Vec<u32> = vec![1, 4, 7];
+    let step0_toks: Vec<u32> = (0..8).map(|k| 1200 + k as u32 * 13).collect();
+    let step1_toks: Vec<u32> = vec![2201, 2204, 2207];
+
+    let mut sw_ser = eng.init_swarm(8, 16);
+    eng.forward_swarm_step_slots(&mut sw_ser, &slots_all, &step0_toks, Some(false));
+    eng.forward_swarm_step_slots(&mut sw_ser, &slots_sub, &step1_toks, Some(false));
+    let ser_logits: Vec<Vec<f32>> = (0..3).map(|j| sw_ser.logits_slot(j).to_vec()).collect();
+
+    let mut sw_hyd = eng.init_swarm(8, 16);
+    eng.forward_swarm_step_slots(&mut sw_hyd, &slots_all, &step0_toks, Some(true));
+    eng.forward_swarm_step_slots(&mut sw_hyd, &slots_sub, &step1_toks, Some(true));
+    let mut max_sw_diff = 0.0f32;
+    for j in 0..3 {
+        let d = max_abs_diff(&ser_logits[j], sw_hyd.logits_slot(j));
+        max_sw_diff = max_sw_diff.max(d);
+        assert_eq!(
+            argmax_vec(&ser_logits[j]),
+            sw_hyd.argmax_worker(j).0,
+            "Hydragen swarm argmax mismatch at compacted worker {j} (max_diff={d})"
+        );
+    }
+    assert!(max_sw_diff < 5e-2, "Hydragen swarm vs serial diff too high: {max_sw_diff}");
+    println!("[PASS] 6. Hydragen Shared-Prefix Swarm vs Serial + Elastic Compaction (pos=2600, B=8->3): max_diff={max_sw_diff:.6}");
     println!("ALL SELFTESTS PASSED!");
 }
 
@@ -618,4 +654,199 @@ fn run_bench_think(eng: &mut MuseEngine, df: &mut DFlash2, think_alpha: f32) {
         think_alpha, gen.len() - 1, tot_s, (gen.len() - 1) as f64 / tot_s,
         rounds, total_acc as f64 / r, lenient_hits, non_contig, d_ms / r, v_ms / r, c_ms / r
     );
+}
+
+fn extract_boxed(s: &str) -> Option<String> {
+    let idx = s.rfind("\\boxed{")?;
+    let rest = &s[idx + 7..];
+    let end = rest.find('}')?;
+    Some(rest[..end].trim().to_string())
+}
+
+fn run_swarm_demo(eng: &mut MuseEngine) {
+    use server::{sample_logits, Rng, TOK_EOS, TOK_EOT, TOK_MSG, TOK_START};
+    let tok = tokenizer::Tokenizer::load(&eng.gguf);
+    const TOK_BOS: u32 = 200000;
+
+    let problem = "Find the number of ordered triples (a, b, c) of positive integers such that a + b + c = 20, gcd(a, b, c) = 1, and a, b, c are the side lengths of a non-degenerate triangle. Be concise and put your final integer answer in \\boxed{N}.";
+    let mut prompt = vec![TOK_BOS, TOK_START];
+    prompt.extend(tok.encode("user", false));
+    prompt.push(TOK_MSG);
+    prompt.extend(tok.encode(problem, false));
+    prompt.push(TOK_EOT);
+    prompt.push(TOK_START);
+    prompt.extend(tok.encode("assistant", false));
+    prompt.push(TOK_MSG);
+
+    // 1. Single-agent reference parity check (B=1 vs B=64 worker 0)
+    eng.reset();
+    eng.prefill(&prompt, 64);
+    let p_logits = eng.logits().to_vec();
+    let (first_tok, _) = eng.argmax();
+    let mut ckpt = engine::MusePromptCheckpoint::default();
+    eng.save_checkpoint(&mut ckpt);
+
+    let mut ref_toks = vec![first_tok];
+    let mut ref_last_logits = Vec::new();
+    for step in 0..4 {
+        eng.forward_token(*ref_toks.last().unwrap(), true);
+        let (nt, _) = eng.argmax();
+        ref_toks.push(nt);
+        if step == 3 { ref_last_logits = eng.logits().to_vec(); }
+    }
+
+    eng.restore_checkpoint(&ckpt);
+    let mut sw_check = eng.init_swarm(64, 16);
+    let mut cur_toks = vec![first_tok; 64];
+    for _ in 0..4 {
+        eng.forward_swarm_step(&mut sw_check, &cur_toks);
+        let (nt, _) = sw_check.argmax_worker(0);
+        cur_toks.fill(nt);
+    }
+    let max_diff = ref_last_logits.iter().zip(sw_check.logits_slot(0).iter())
+        .map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    println!(
+        "=== MUSE-METAL 64-WORKER SHARED-PREFIX SWARM DEMO ===\n[PARITY] B=1 vs B=64 worker 0 (4 greedy steps): ref={:?} swarm0_last={} max_logit_diff={:.6}",
+        ref_toks, cur_toks[0], max_diff
+    );
+    drop(sw_check);
+
+    // 2. Speed Scaling Ladder: B = 1, 16, 32, 64 (32 synchronized steps each!)
+    println!("\n=== SPEED SCALING LADDER (shared prefix={} tok, 32 steps each) ===", eng.pos);
+    let mut base_tps = 0.0f64;
+    for &b in &[1usize, 16, 32, 64] {
+        let mut sw = eng.init_swarm(b, 40);
+        let mut toks = vec![first_tok; b];
+        // 2 warmup steps
+        for _ in 0..2 {
+            eng.forward_swarm_step(&mut sw, &toks);
+            for w in 0..b { toks[w] = sw.argmax_worker(w).0; }
+        }
+        let t0 = Instant::now();
+        let steps = 32usize;
+        for _ in 0..steps {
+            eng.forward_swarm_step(&mut sw, &toks);
+            for w in 0..b { toks[w] = sw.argmax_worker(w).0; }
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ms_step = ms / steps as f64;
+        let agg_tps = (b * steps) as f64 / (ms / 1000.0);
+        let per_tps = steps as f64 / (ms / 1000.0);
+        if b == 1 { base_tps = agg_tps; }
+        let kv_mb = sw.kv_bytes as f64 / (1024.0 * 1024.0);
+        println!(
+            "  B={:<2} workers | {:6.2} ms/step | {:5.2} tok/s per worker | {:6.1} tok/s AGGREGATE ({:4.2}x vs B=1) | tail_kv={:.0} MiB",
+            b, ms_step, per_tps, agg_tps, agg_tps / base_tps, kv_mb
+        );
+    }
+
+    // 2B. Long-Prefix (P = 64,000!) Hydragen TensorOps vs Serial k_sdpa_swarm Proof (B=16 & B=32)
+    let seed_swa: Vec<u32> = (0..engine::SWA_CAP).map(|k| if k == 0 { 200000 } else { (500 + (k * 41) % 9000) as u32 }).collect();
+    eng.reset();
+    eng.prefill(&seed_swa, 64);
+    eng.tile_kv_to(64_000);
+    println!("\n=== LONG-PREFIX HYDRAGEN VS SERIAL SWARM BENCH (shared prefix=64,000 tok, 13 Global NoPE + 39 SWA) ===");
+    for &b in &[16usize, 32usize, 64usize] {
+        let slots: Vec<u32> = (0..b as u32).collect();
+        let toks: Vec<u32> = (0..b).map(|k| 1500 + k as u32).collect();
+        let mut sw_s = eng.init_swarm(b, 16);
+        eng.forward_swarm_step_slots(&mut sw_s, &slots, &toks, Some(false)); // warmup
+        let t_s = Instant::now();
+        for _ in 0..8 { eng.forward_swarm_step_slots(&mut sw_s, &slots, &toks, Some(false)); }
+        let ms_ser = t_s.elapsed().as_secs_f64() * 1000.0 / 8.0;
+        let ref_l = sw_s.logits_slot(0).to_vec();
+
+        let mut sw_h = eng.init_swarm(b, 16);
+        eng.forward_swarm_step_slots(&mut sw_h, &slots, &toks, Some(true)); // warmup
+        let t_h = Instant::now();
+        for _ in 0..8 { eng.forward_swarm_step_slots(&mut sw_h, &slots, &toks, Some(true)); }
+        let ms_hyd = t_h.elapsed().as_secs_f64() * 1000.0 / 8.0;
+        let diff = max_abs_diff(&ref_l, sw_h.logits_slot(0));
+        println!(
+            "  B={:<2} @ 64K | Serial: {:6.2} ms/step ({:5.1} t/s) | Hydragen: {:6.2} ms/step ({:5.1} t/s) | Speedup: {:.2}x | max_diff={:.6}",
+            b, ms_ser, b as f64 / (ms_ser / 1000.0), ms_hyd, b as f64 / (ms_hyd / 1000.0), ms_ser / ms_hyd, diff
+        );
+    }
+    // Restore original short prompt for Live 64-worker consensus demo
+    eng.reset();
+    eng.prefill(&prompt, 64);
+
+    // 3. LIVE 64-WORKER BEST-OF-64 SOLVE (temp=0.7, 64 independent seeds!)
+    let n_w = 64usize;
+    let max_gen = 512usize;
+    println!(
+        "\n=== LIVE 64-WORKER BEST-OF-64 CONSENSUS SOLVE (temp=0.7, up to {} tok/worker = {} max tokens) ===",
+        max_gen, n_w * max_gen
+    );
+    let mut sw = eng.init_swarm(n_w, max_gen + 2);
+    let mut rngs: Vec<Rng> = (0..n_w).map(|w| Rng::new(1000 + w as u64)).collect();
+    let mut gens: Vec<Vec<u32>> = vec![Vec::with_capacity(max_gen); n_w];
+    let mut done: Vec<bool> = vec![false; n_w];
+    let mut step_toks: Vec<u32> = Vec::with_capacity(n_w);
+    // Sample diverse first tokens from shared prompt logits!
+    for w in 0..n_w {
+        let t = sample_logits(&p_logits, 0.7, 64, 0.95, 0.05, &mut rngs[w]);
+        step_toks.push(t);
+        gens[w].push(t);
+    }
+
+    let t_live = Instant::now();
+    let mut active_toks_generated = n_w;
+    let mut total_steps = 0usize;
+    for step in 0..(max_gen - 1) {
+        eng.forward_swarm_step(&mut sw, &step_toks);
+        total_steps += 1;
+        let mut active = 0usize;
+        for w in 0..n_w {
+            if done[w] { continue; }
+            let nt = sample_logits(sw.logits_slot(w), 0.7, 64, 0.95, 0.05, &mut rngs[w]);
+            step_toks[w] = nt;
+            gens[w].push(nt);
+            active_toks_generated += 1;
+            if matches!(nt, TOK_EOT | TOK_EOS) {
+                done[w] = true;
+            } else {
+                active += 1;
+            }
+        }
+        if (step + 1) % 64 == 0 || active == 0 {
+            let el = t_live.elapsed().as_secs_f64();
+            println!(
+                "  step {:3}/{}: active={:2}/64 finished={:2}/64 | wall={:5.2}s | raw_batch={:5.1} t/s | useful={:5.1} t/s",
+                step + 1, max_gen - 1, active, n_w - active, el,
+                (total_steps * n_w) as f64 / el, active_toks_generated as f64 / el
+            );
+        }
+        if active == 0 { break; }
+    }
+
+    let wall_s = t_live.elapsed().as_secs_f64();
+    let mut votes: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut parsed_n = 0usize;
+    let mut samples: Vec<(usize, Option<String>, String)> = Vec::new();
+    for w in 0..n_w {
+        let bytes: Vec<u8> = gens[w].iter().flat_map(|&id| tok.decode_bytes(id)).collect();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let ans = extract_boxed(&text);
+        if let Some(ref a) = ans {
+            *votes.entry(a.clone()).or_insert(0) += 1;
+            parsed_n += 1;
+        }
+        if w < 4 {
+            let snip: String = text.chars().take(180).collect::<String>().replace('\n', " ");
+            samples.push((w, ans, snip));
+        }
+    }
+    let mut ranked: Vec<(String, usize)> = votes.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+
+    println!(
+        "\n=== 64-WORKER CONSENSUS RESULT ===\n  Wall time      : {:.2}s ({} steps, {} useful tokens across 64 workers)\n  Throughput     : {:.1} tok/s raw batch | {:.1} tok/s useful generated\n  Boxed parsed   : {}/64 workers finished with \\boxed{{...}}\n  Vote tally     : {:?}",
+        wall_s, total_steps, active_toks_generated,
+        (total_steps * n_w) as f64 / wall_s, active_toks_generated as f64 / wall_s,
+        parsed_n, ranked
+    );
+    for (w, ans, snip) in samples {
+        println!("  [worker {:02}] ans={:?} | {:?}...", w, ans, snip);
+    }
 }

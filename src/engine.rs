@@ -49,6 +49,9 @@ const KERNELS: &[&str] = &[
     "k_logits_softcap",
     "k_f32_to_f16",
     "k_compact_tree_kv",
+    "k_qk_rope_kv_swarm",
+    "k_sdpa_swarm",
+    "k_sdpa_swarm_reduce",
 ];
 
 #[repr(C)] struct EmbedBatchArgs { emb_lo: u32, emb_hi: u32, row_bytes: u32, ty: u32, out_off: u32, eps: f32 }
@@ -93,6 +96,55 @@ const KERNELS: &[&str] = &[
 #[repr(C)] struct LmHeadArgs { w_lo: u32, w_hi: u32, row_bytes: u32, ty: u32, in_off: u32, rows: u32, cols: u32, m_out: u32, logit_scale: f32, softcap: f32 }
 #[repr(C)] struct SoftcapArgs { n: u32, logit_scale: f32, softcap: f32 }
 #[repr(C)] struct CastArgs { in_off: u32, out_off: u32, n: u32 }
+#[repr(C)] struct SwarmQkArgs {
+    q_off: u32, k_off: u32, v_off: u32, qn_off: u32, kn_off: u32, qh_off: u32,
+    swarm_off_lo: u32, swarm_off_hi: u32,
+    prefix_len: u32, step: u32, layer_tail: u32, m_stride: u32, is_swa: u32,
+    rope_theta: f32, eps: f32, scale: f32,
+    slot_ids: [u32; 64],
+}
+#[repr(C)] struct SwarmSdpaArgs {
+    q_off: u32, gate_off: u32, out_off: u32, scratch_off: u32,
+    kv_off_lo: u32, kv_off_hi: u32,
+    swarm_off_lo: u32, swarm_off_hi: u32,
+    kv_cap: u32, kv_stride: u32, prefix_len: u32, step: u32, layer_tail: u32, n_splits: u32, is_swa: u32, out_half: u32,
+    scale: f32,
+    slot_ids: [u32; 64],
+}
+
+/// Elastic shared-prefix multi-worker swarm state (up to `MAX_BATCH = 64` parallel Muse-30B workers!).
+pub struct SwarmState {
+    pub kv_buf: Buf,
+    pub logits_buf: Buf,
+    pub max_workers: usize,
+    pub active_m: usize,
+    pub max_tail: usize,
+    pub global_cap: usize,
+    pub layer_tail: Vec<usize>,
+    pub layer_kv_off_halves: Vec<u64>,
+    pub kv_bytes: usize,
+    pub prefix_len: usize,
+    pub step: usize,
+    pub n_vocab: usize,
+}
+impl SwarmState {
+    pub fn logits_slot(&self, active_idx: usize) -> &[f32] {
+        assert!(active_idx < self.active_m);
+        unsafe {
+            let ptr = self.logits_buf.contents().as_ptr() as *const f32;
+            std::slice::from_raw_parts(ptr.add(active_idx * self.n_vocab), self.n_vocab)
+        }
+    }
+    pub fn argmax_worker(&self, active_idx: usize) -> (u32, f32) {
+        let l = self.logits_slot(active_idx);
+        let mut bi = 0usize;
+        let mut bv = f32::NEG_INFINITY;
+        for (i, &v) in l.iter().enumerate() {
+            if v > bv { bv = v; bi = i; }
+        }
+        (bi as u32, bv)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct WRef { pub off: u64, pub row_bytes: u32, pub ty: u32, pub rows: u32, pub cols: u32 }
@@ -215,6 +267,9 @@ pub struct MuseEngine {
     p_softcap: Pso,
     p_cast_f16: Pso,
     p_compact_kv: Pso,
+    p_qk_rope_swarm: Pso,
+    p_sdpa_swarm: Pso,
+    p_sdpa_swarm_reduce: Pso,
     layers: Vec<Layer>,
     pub emb: WRef,
     pub out_w: WRef,
@@ -349,6 +404,9 @@ impl MuseEngine {
         let p_softcap = gpu.pso("k_logits_softcap");
         let p_cast_f16 = gpu.pso("k_f32_to_f16");
         let p_compact_kv = gpu.pso("k_compact_tree_kv");
+        let p_qk_rope_swarm = gpu.pso("k_qk_rope_kv_swarm");
+        let p_sdpa_swarm = gpu.pso("k_sdpa_swarm");
+        let p_sdpa_swarm_reduce = gpu.pso("k_sdpa_swarm_reduce");
 
         let n_global = layers.iter().filter(|l| !l.is_swa).count();
         eprintln!(
@@ -371,6 +429,7 @@ impl MuseEngine {
             p_gemm64_q8, p_gemm64_q5, p_gemm64_q4k, p_gemm64_bf16,
             p_qk_rope_kv, p_sdpa_gated, p_sdpa_splitk, p_sdpa_reduce, p_sdpa_gqa_splitk, p_sdpa_gqa_reduce,
             p_swiglu, p_copy_tap, p_lm_head, p_lm_q8, p_lm_q4k, p_lm_bf16, p_softcap, p_cast_f16, p_compact_kv,
+            p_qk_rope_swarm, p_sdpa_swarm, p_sdpa_swarm_reduce,
             layers, emb, out_w, out_norm_off, n_vocab, max_ctx, pos: 0,
             max_written_pos: 0, valid_logits: 0, valid_taps: 0,
             rms_eps, post_norm_eps, rope_theta, logit_scale, softcap,
@@ -831,6 +890,285 @@ impl MuseEngine {
 
     pub fn forward_token(&mut self, tok_id: u32, compute_logits: bool) {
         self.forward_batch(&[tok_id], u8::from(compute_logits), false);
+    }
+
+    /// Allocate an elastic shared-prefix swarm of up to `max_workers` (`1..=64`) sharing `[0..self.pos)` with ZERO copies!
+    /// SWA layers cap per-worker tail storage at `min(max_tail, SWA)`; Global NoPE layers start at `min(max_tail, SWA)`
+    /// and grow geometrically on demand via `try_grow_swarm` (Rule 3: zero artificial caps, zero upfront OOM!).
+    pub fn init_swarm(&self, max_workers: usize, max_tail: usize) -> SwarmState {
+        assert!(max_workers >= 1 && max_workers <= MAX_BATCH, "max_workers {max_workers} out of 1..={MAX_BATCH}");
+        assert!(max_tail >= 1 && self.pos + max_tail <= self.max_ctx);
+        let global_cap = max_tail.min(SWA);
+        let (layer_tail, layer_kv_off_halves, kv_bytes) = self.swarm_layout(max_workers, global_cap);
+        let logits_bytes = max_workers * self.n_vocab * 4;
+        SwarmState {
+            kv_buf: self.gpu.buffer(kv_bytes),
+            logits_buf: self.gpu.buffer(logits_bytes),
+            max_workers,
+            active_m: max_workers,
+            max_tail,
+            global_cap,
+            layer_tail,
+            layer_kv_off_halves,
+            kv_bytes,
+            prefix_len: self.pos,
+            step: 0,
+            n_vocab: self.n_vocab,
+        }
+    }
+
+    fn swarm_layout(&self, max_workers: usize, global_cap: usize) -> (Vec<usize>, Vec<u64>, usize) {
+        let mut layer_tail = Vec::with_capacity(self.layers.len());
+        let mut layer_kv_off_halves = Vec::with_capacity(self.layers.len());
+        let mut off_halves: u64 = 0;
+        for l in &self.layers {
+            let lt = if l.is_swa { global_cap.min(SWA) } else { global_cap };
+            layer_tail.push(lt);
+            layer_kv_off_halves.push(off_halves);
+            off_halves += (max_workers as u64) * 2u64 * (lt as u64) * (KV_DIM as u64);
+        }
+        (layer_tail, layer_kv_off_halves, (off_halves as usize) * 2)
+    }
+
+    /// Geometrically double Global NoPE tail capacity on demand; returns `false` if hardware `MTLBuffer` limit is hit.
+    pub fn try_grow_swarm(&self, swarm: &mut SwarmState) -> bool {
+        if swarm.step < swarm.global_cap { return true; }
+        if swarm.global_cap >= swarm.max_tail { return false; }
+        let new_cap = (swarm.global_cap * 2).min(swarm.max_tail);
+        let (new_lt, new_offs, new_bytes) = self.swarm_layout(swarm.max_workers, new_cap);
+        let Some(new_buf) = self.gpu.try_buffer(new_bytes) else { return false; };
+        unsafe {
+            let src_ptr = swarm.kv_buf.contents().as_ptr() as *const u16;
+            let dst_ptr = new_buf.contents().as_ptr() as *mut u16;
+            for (il, l) in self.layers.iter().enumerate() {
+                let old_lt = swarm.layer_tail[il];
+                let dst_lt = new_lt[il];
+                let old_base = swarm.layer_kv_off_halves[il] as usize;
+                let dst_base = new_offs[il] as usize;
+                if l.is_swa {
+                    let n_h = swarm.max_workers * 2 * old_lt * KV_DIM;
+                    std::ptr::copy_nonoverlapping(src_ptr.add(old_base), dst_ptr.add(dst_base), n_h);
+                } else {
+                    let old_slab = old_lt * KV_DIM;
+                    let dst_slab = dst_lt * KV_DIM;
+                    let valid_h = swarm.step * KV_DIM;
+                    for w in 0..swarm.max_workers {
+                        let s_w = old_base + w * 2 * old_slab;
+                        let d_w = dst_base + w * 2 * dst_slab;
+                        std::ptr::copy_nonoverlapping(src_ptr.add(s_w), dst_ptr.add(d_w), valid_h);
+                        std::ptr::copy_nonoverlapping(src_ptr.add(s_w + old_slab), dst_ptr.add(d_w + dst_slab), valid_h);
+                    }
+                }
+            }
+        }
+        swarm.kv_buf = new_buf;
+        swarm.global_cap = new_cap;
+        swarm.layer_tail = new_lt;
+        swarm.layer_kv_off_halves = new_offs;
+        swarm.kv_bytes = new_bytes;
+        true
+    }
+
+    pub fn forward_swarm_step(&self, swarm: &mut SwarmState, tokens: &[u32]) {
+        let slots: Vec<u32> = (0..tokens.len() as u32).collect();
+        self.forward_swarm_step_slots(swarm, &slots, tokens, None);
+    }
+
+    /// Execute ONE synchronized forward step for `m = active_slots.len()` active swarm workers (`1..=max_workers`)
+    /// using Hydragen Metal 4 TensorOps (`k_sdpa_gqa_splitk` + `k_sdpa_swarm_reduce`) over the shared prefix `[0..prefix_len)`
+    /// and zero-copy elastic `slot_ids[64]` compaction for finished workers!
+    pub fn forward_swarm_step_slots(
+        &self,
+        swarm: &mut SwarmState,
+        active_slots: &[u32],
+        tokens: &[u32],
+        force_hydragen: Option<bool>,
+    ) {
+        let m = tokens.len();
+        assert!(m >= 1 && m <= swarm.max_workers && active_slots.len() == m);
+        assert!(swarm.step < swarm.max_tail, "swarm step {} >= max_tail {}", swarm.step, swarm.max_tail);
+        if swarm.step >= swarm.global_cap {
+            assert!(self.try_grow_swarm(swarm), "failed growing SwarmState KV beyond {} tokens", swarm.global_cap);
+        }
+        let mut slot_ids = [0u32; 64];
+        let mut seen_mask = 0u64;
+        for (i, &s) in active_slots.iter().enumerate() {
+            assert!((s as usize) < swarm.max_workers, "slot {s} >= max_workers {}", swarm.max_workers);
+            assert!((seen_mask & (1u64 << s)) == 0, "duplicate active slot {s}");
+            seen_mask |= 1u64 << s;
+            slot_ids[i] = s;
+        }
+        for &tok in tokens {
+            assert!((tok as usize) < self.n_vocab, "token id {tok} >= vocab {}", self.n_vocab);
+        }
+
+        unsafe {
+            let dst = self.toks_buf.contents().as_ptr() as *mut u32;
+            std::ptr::copy_nonoverlapping(tokens.as_ptr(), dst, m);
+        }
+
+        let cb = self.gpu.cmd();
+        let enc = Enc::new(&cb);
+        enc.buf(&self.w_buf, 0, 0);
+        enc.buf(&self.pb_buf, 0, 1);
+        enc.buf(&self.a_buf, 0, 2);
+        enc.buf(&self.kv_buf, 0, 3);
+        enc.buf(&swarm.logits_buf, 0, 4);
+        enc.buf(&self.toks_buf, 0, 6);
+        enc.buf(&swarm.kv_buf, 0, 7);
+
+        let (norm_out, norm_mode) = if m > 1 { (A_HALF, 2u32) } else { (A_NORM, 0u32) };
+        enc.pso(&self.p_embed);
+        enc.bytes(&EmbedBatchArgs {
+            emb_lo: self.emb.lo(), emb_hi: self.emb.hi(), row_bytes: self.emb.row_bytes,
+            ty: self.emb.ty, out_off: A_H, eps: self.rms_eps,
+        }, 5);
+        enc.dispatch((m, 1, 1), 256);
+        enc.barrier();
+
+        enc.pso(&self.p_rmsnorm);
+        enc.bytes(&NormBatchArgs {
+            in_off: A_H, out_off: norm_out, res_off: 0, w_off: self.layers[0].attn_norm_off,
+            n: E as u32, add_res: norm_mode, eps: self.rms_eps,
+        }, 5);
+        enc.dispatch((m, 1, 1), 256);
+        enc.barrier();
+
+        let scale = 1.0f32 / (HD as f32).sqrt();
+        let n_layers = self.layers.len();
+        let cur_pos = swarm.prefix_len + swarm.step;
+        let mut tree_depth = [0u32; 16];
+        tree_depth[0] = swarm.step as u32;
+        let tree_mask = [0u32; 16];
+
+        for (il, l) in self.layers.iter().enumerate() {
+            for (w, out_off) in [(l.wq, A_Q), (l.wk, A_K), (l.wv, A_V), (l.wgate, A_GATE)] {
+                self.dispatch_gemm(&enc, w, A_NORM, out_off, m);
+            }
+            enc.barrier();
+
+            let start_p = if l.is_swa && cur_pos >= SWA { cur_pos - SWA + 1 } else { 0 };
+            let prefix_span = swarm.prefix_len.saturating_sub(start_p);
+            let use_hydragen = match force_hydragen {
+                Some(b) => m >= 2 && prefix_span > 0 && b,
+                None => m >= 2 && prefix_span >= 256,
+            };
+            let m_stride = if use_hydragen { (m + 1) & !1 } else { 0 };
+            let sw_off = swarm.layer_kv_off_halves[il];
+            let lt = swarm.layer_tail[il] as u32;
+
+            enc.pso(&self.p_qk_rope_swarm);
+            enc.bytes(&SwarmQkArgs {
+                q_off: A_Q, k_off: A_K, v_off: A_V, qn_off: l.q_norm_off, kn_off: l.k_norm_off, qh_off: A_QH,
+                swarm_off_lo: sw_off as u32, swarm_off_hi: (sw_off >> 32) as u32,
+                prefix_len: swarm.prefix_len as u32, step: swarm.step as u32, layer_tail: lt,
+                m_stride: m_stride as u32, is_swa: u32::from(l.is_swa),
+                rope_theta: self.rope_theta, eps: self.rms_eps, scale, slot_ids,
+            }, 5);
+            enc.dispatch((NH + NKV, m, 1), HD);
+            enc.barrier();
+
+            if use_hydragen {
+                let n_blocks = prefix_span.div_ceil(64);
+                let n_splits = (n_blocks / 8).clamp(1, SPLITS);
+                let m_pairs = m.div_ceil(2);
+                enc.pso(&self.p_sdpa_gqa_splitk);
+                enc.bytes(&SdpaGqaArgs {
+                    q_off: A_QH, gate_off: A_GATE, out_off: A_HALF, scratch_off: A_SPLIT,
+                    kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
+                    kv_cap: l.kv_cap, kv_stride: l.kv_stride, pos0: swarm.prefix_len as u32,
+                    m_tokens: m as u32, n_splits: n_splits as u32, is_swa: u32::from(l.is_swa),
+                    m_stride: m_stride as u32, scale, tree_mode: 2, tree_depth, tree_mask,
+                }, 5);
+                enc.dispatch((NKV, m_pairs, n_splits), 128);
+                enc.barrier();
+
+                enc.pso(&self.p_sdpa_swarm_reduce);
+                enc.bytes(&SwarmSdpaArgs {
+                    q_off: A_Q, gate_off: A_GATE, out_off: A_HALF, scratch_off: A_SPLIT,
+                    kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
+                    swarm_off_lo: sw_off as u32, swarm_off_hi: (sw_off >> 32) as u32,
+                    kv_cap: l.kv_cap, kv_stride: l.kv_stride, prefix_len: swarm.prefix_len as u32,
+                    step: swarm.step as u32, layer_tail: lt, n_splits: n_splits as u32,
+                    is_swa: u32::from(l.is_swa), out_half: 1, scale, slot_ids,
+                }, 5);
+                enc.dispatch((NH, m, 1), 32);
+            } else {
+                enc.pso(&self.p_sdpa_swarm);
+                enc.bytes(&SwarmSdpaArgs {
+                    q_off: A_Q, gate_off: A_GATE, out_off: if m > 1 { A_HALF } else { A_SDPA }, scratch_off: A_SPLIT,
+                    kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
+                    swarm_off_lo: sw_off as u32, swarm_off_hi: (sw_off >> 32) as u32,
+                    kv_cap: l.kv_cap, kv_stride: l.kv_stride, prefix_len: swarm.prefix_len as u32,
+                    step: swarm.step as u32, layer_tail: lt, n_splits: 0,
+                    is_swa: u32::from(l.is_swa), out_half: u32::from(m > 1), scale, slot_ids,
+                }, 5);
+                enc.dispatch((NH, m, 1), 32);
+            }
+            enc.barrier();
+
+            self.dispatch_gemm(&enc, l.wo, A_SDPA, A_TMP, m);
+            enc.barrier();
+
+            enc.pso(&self.p_rmsnorm_pair);
+            enc.bytes(&NormPairArgs {
+                in_off: A_TMP, res_off: A_H, out_off: norm_out,
+                w1_off: l.post_attn_norm_off, w2_off: l.ffn_norm_off,
+                out_half: u32::from(m > 1), eps1: self.post_norm_eps, eps2: self.rms_eps,
+            }, 5);
+            enc.dispatch((m, 1, 1), 256);
+            enc.barrier();
+
+            self.dispatch_gemm(&enc, l.ffn_gate, A_NORM, A_FFG, m);
+            self.dispatch_gemm(&enc, l.ffn_up, A_NORM, A_FFU, m);
+            enc.barrier();
+
+            enc.pso(&self.p_swiglu);
+            enc.bytes(&SwigluArgs {
+                gate_off: A_FFG, up_off: A_FFU, out_off: if m > 1 { A_HALF } else { A_FFG },
+                n: (m * FF) as u32, out_half: u32::from(m > 1),
+            }, 5);
+            enc.dispatch(((m * FF).div_ceil(256), 1, 1), 256);
+            enc.barrier();
+
+            self.dispatch_gemm(&enc, l.ffn_down, A_FFG, A_TMP, m);
+            enc.barrier();
+
+            let next_w = if il + 1 < n_layers { self.layers[il + 1].attn_norm_off } else { self.out_norm_off };
+            enc.pso(&self.p_rmsnorm_pair);
+            enc.bytes(&NormPairArgs {
+                in_off: A_TMP, res_off: A_H, out_off: norm_out,
+                w1_off: l.post_ffn_norm_off, w2_off: next_w,
+                out_half: u32::from(m > 1), eps1: self.post_norm_eps, eps2: self.rms_eps,
+            }, 5);
+            enc.dispatch((m, 1, 1), 256);
+            enc.barrier();
+        }
+
+        let lm_in = if m > 1 { A_HALF } else { A_NORM };
+        enc.bytes(&LmHeadArgs {
+            w_lo: self.out_w.lo(), w_hi: self.out_w.hi(), row_bytes: self.out_w.row_bytes, ty: self.out_w.ty,
+            in_off: lm_in, rows: self.out_w.rows, cols: self.out_w.cols, m_out: m as u32,
+            logit_scale: self.logit_scale, softcap: self.softcap,
+        }, 5);
+        if m == 1 {
+            enc.pso(&self.p_lm_head);
+            enc.dispatch(((self.out_w.rows as usize).div_ceil(16), 1, 1), 128);
+        } else {
+            let pso = match self.out_w.ty {
+                T_Q8_0 => &self.p_lm_q8,
+                T_Q4_K => &self.p_lm_q4k,
+                _ => &self.p_lm_bf16,
+            };
+            enc.pso(pso);
+            enc.dispatch(((self.out_w.rows as usize).div_ceil(32), m.div_ceil(16), 1), 128);
+        }
+
+        enc.end();
+        cb.commit();
+        wait_ok(&cb, "forward_swarm_step_slots");
+        swarm.step += 1;
+        swarm.active_m = m;
     }
 
     pub fn prefill(&mut self, tokens: &[u32], batch_size: usize) {

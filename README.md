@@ -45,6 +45,7 @@
 | **6** | **DFlash-2 v2 (`FP16×FP16` NA + GQA-8 Split-K + SWA-Tail `skip_prefill`)** | `-272` net LOC; real `114.5K`-ctx coding+`<think>` A/B vs v2b: prefill `476 → 508 t/s` (`-14.9s`), decode **`35.4 → 41.7 t/s` (`+17.8%`, `-4.79 ms/round`)** |
 | **7** | **Native `1M` Lazy KV + Scoped `to=self` `--think-alpha 0.05` Fallback** | Zero `--ctx` caps; `100%` strict exact verification outside `to=self` (all code/diffs/tool-JSON/answers), exact `K`-elem sampler with deterministic tie-break |
 | **8** | **`0.28 ms` GPU-Blitted Turn-Start Checkpoint + `MTLResidencySet` + Shared Queue (`v5`)** | Snapshots all 39 SWA-2048 slabs (`99.94 MiB`) + DFlash-2 KV (`50 MiB`) in `0.28 ms` (`13` linear Global NoPE layers need no copy), fixing `10` mid-task cold flushes (`27m 12s` wasted in `v4` C1–C4); verified bit-exact (`68.3 ms` vs `1,016.9 ms` cold ref) + `5 ms` residency keep-alive |
+| **9** | **Hydragen Shared-Prefix Elastic Swarm Mode (`B = 1 ↔ 64`, `v6`)** | Zero-copy shared-prefix branching (`[0..P)` read-only in `KV`, per-worker private tails in `SWARM_KV` with SWA-2048 cap + on-demand geometric NoPE growth); reuses `k_sdpa_gqa_splitk` (`tree_mode=2`) + `k_sdpa_swarm_reduce` LSE merge + elastic `slot_ids[64]` compaction for **`549.4 t/s` @ `B=64`** (`24.17×` vs `B=1`) and **`459.1 t/s` @ `B=64 / 64K`** (`4.88×` vs serial; `5.45×` @ `B=16 / 64K`, `max_diff=0.012`) |
 
 ---
 
@@ -60,23 +61,55 @@ cargo build --release
   -md /path/to/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
   --selftest
 
-# 3. Serve native RPC backend (full 1M lazy KV, Tree N=16 + DFlash-2)
+# 3. Serve native RPC backend (full 1M lazy KV, Tree N=16 + DFlash-2 + /swarm_generate)
 ./target/release/muse-metal \
   -m /path/to/Muse-Glimmer-1.5-30B-Q8_HYBRID.gguf \
   -md /path/to/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
   --think-alpha 0.05 --serve --port 10031
+
+# 4. Run 64-worker shared-prefix scaling + 64K Hydragen benchmark
+./target/release/muse-metal \
+  -m /path/to/Muse-Glimmer-1.5-30B-Q8_HYBRID.gguf \
+  --swarm-demo
+```
+
+### Shared-Prefix Elastic Swarm Mode (`B = 1 ↔ 64`, `POST /swarm_generate`)
+
+Because Muse-30B is dense (`20.94 GiB` streamed per step), decoding `B = 16..64` workers sharing one joint KV prefix `[0..P)` amortizes weight bandwidth across all workers at `0` prefix KV copy cost — and **Hydragen TensorOps** (`k_sdpa_gqa_splitk` + `k_sdpa_swarm_reduce` LSE merge) keeps long-prefix throughput flat at `64K` context while elastic `slot_ids[64]` compaction drops finished workers live (`B = 64 → k → 1`):
+
+| Regime | Batch (`B`) | Serial `k_sdpa_swarm` | Hydragen TensorOps | Speedup / Scaling | Max Logit Diff |
+|---|---:|---:|---:|---:|---:|
+| **Short prefix (`76` tok)** | `B = 1` | `43.99 ms/step` (`22.7 t/s`) | — | `1.00×` | — |
+| **Short prefix (`76` tok)** | `B = 16` | `74.26 ms/step` (`215.5 t/s`) | — | `9.48×` vs `B=1` | — |
+| **Short prefix (`76` tok)** | `B = 32` | `103.46 ms/step` (`309.3 t/s`) | — | `13.61×` vs `B=1` | — |
+| **Short prefix (`76` tok)** | `B = 64` | `116.48 ms/step` (**`549.4 t/s`**) | — | **`24.17×` vs `B=1`** | `0.007911` *(vs `B=1`)* |
+| **Long prefix (`64,000` tok)** | **`B = 16`** | `443.85 ms/step` (`36.0 t/s`) | **`81.38 ms/step` (`196.6 t/s`)** | **`5.45×` vs Serial** | `0.012256` |
+| **Long prefix (`64,000` tok)** | **`B = 32`** | `485.57 ms/step` (`65.9 t/s`) | **`115.80 ms/step` (`276.3 t/s`)** | **`4.19×` vs Serial** | `0.012256` |
+| **Long prefix (`64,000` tok)** | **`B = 64`** | `680.58 ms/step` (`94.0 t/s`) | **`139.40 ms/step` (`459.1 t/s`)** | **`4.88×` vs Serial** | `0.012256` |
+
+*(Verified `6/6` in `--selftest`, including physical `SWA_CAP=2560` ring wrap + elastic `B=8→3` compaction at `pos=2600` with `max_diff=0.004345`.)*
+
+```sh
+# Fork up to 64 variable-length worker suffixes off one shared prefix (reuses prefix KV + Turn-Start Checkpoint):
+curl -s http://127.0.0.1:10031/swarm_generate -d '{
+  "prefix_tokens": [200000, ...],
+  "worker_suffixes": [[...], [...]],
+  "temperature": 0.2,
+  "seed": 42,
+  "stop_tokens": [200001, 200008]
+}'
 ```
 
 ### Engine File Map (`src/`)
 
 ```text
-src/engine.rs       52-layer Muse engine (39 SWA-2048 + 13 Global NoPE), Tree N=16 verify & KV compaction, 1M lazy KV
-src/muse.metal      Metal 4 FP16xFP16 matmul2d, 8.16 KiB union GQA-FA + 0.0h V-skip, fused sandwich norms & Q4_K half4
+src/engine.rs       52-layer Muse engine (39 SWA-2048 + 13 Global NoPE), Tree N=16 verify, Elastic SwarmState (1..64) & 1M lazy KV
+src/muse.metal      Metal 4 FP16xFP16 matmul2d, 8.16 KiB union GQA-FA + 0.0h V-skip, Hydragen swarm SDPA & LSE merge, fused norms
 src/dflash2.rs      5-layer DFlash-2 dynamic Tree N=16 drafter + SWA-tail skip_prefill
 src/dflash2.metal   Native FP16xFP16 matmul2d + GQA-8 Split-K SDPA kernels for DFlash-2
-src/server.rs       HTTP RPC server (/tokenize, /detokenize, /generate), exact-first tree draw, MuseThinkState
+src/server.rs       HTTP RPC server (/tokenize, /detokenize, /generate, /swarm_generate), exact-first tree draw, MuseThinkState
 src/gguf.rs         Zero-copy mmap GGUF v3 parser (Q8_0, Q5_0, Q4_K, F16/F32)
-src/metal.rs        Minimal Metal 4 objc2 wrapper (concurrent encoder, barriers, zero-copy buffers)
+src/metal.rs        Minimal Metal 4 objc2 wrapper (concurrent encoder, barriers, zero-copy & fallible buffers)
 src/tokenizer.rs    Native BPE tokenizer + unicode_tables.rs
 ```
 

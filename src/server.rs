@@ -287,6 +287,10 @@ fn handle_conn(
             let resp = handle_generate(&body_str, eng, df, tok, cached_tokens, ckpt_tokens, eng_ckpt, df_ckpt, think_alpha);
             write_resp(&mut stream, 200, &resp)
         }
+        ("POST", "/swarm_generate") => {
+            let resp = handle_swarm_generate(&body_str, eng, df, tok, cached_tokens, ckpt_tokens, eng_ckpt, df_ckpt);
+            write_resp(&mut stream, 200, &resp)
+        }
         _ => write_resp(&mut stream, 404, r#"{"error":"not found"}"#),
     }
 }
@@ -735,4 +739,312 @@ fn json_get_u32_array(s: &str, key: &str) -> Option<Vec<u32>> {
         }
     }
     Some(out)
+}
+
+fn json_get_u32_2d_array(s: &str, key: &str) -> Option<Vec<Vec<u32>>> {
+    let rest = find_json_key(s, key)?;
+    let b = rest.as_bytes();
+    if b.first() != Some(&b'[') { return None; }
+    let mut i = 1usize;
+    let mut out = Vec::new();
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') { i += 1; }
+        if i >= b.len() { return None; }
+        if b[i] == b']' { return Some(out); }
+        if b[i] != b'[' { return None; }
+        let start = i + 1;
+        let rel_end = rest[start..].find(']')?;
+        let inner = &rest[start..start + rel_end];
+        let mut row = Vec::new();
+        for tok in inner.split(',') {
+            let t = tok.trim();
+            if !t.is_empty() {
+                row.push(t.parse::<u32>().ok()?);
+            }
+        }
+        out.push(row);
+        i = start + rel_end + 1;
+    }
+    None
+}
+
+fn handle_swarm_generate(
+    body: &str,
+    eng: &mut MuseEngine,
+    df: &mut Option<DFlash2>,
+    tok: &Tokenizer,
+    cached_tokens: &mut Vec<u32>,
+    ckpt_tokens: &mut Vec<u32>,
+    eng_ckpt: &mut MusePromptCheckpoint,
+    df_ckpt: &mut DraftCheckpoint,
+) -> String {
+    let prefix = json_get_u32_array(body, "prefix_tokens").unwrap_or_default();
+    let suffixes = json_get_u32_2d_array(body, "worker_suffixes").unwrap_or_default();
+    if prefix.is_empty() {
+        return r#"{"error":"empty prefix_tokens"}"#.to_string();
+    }
+    let n_workers = suffixes.len();
+    if n_workers == 0 || n_workers > engine::MAX_BATCH {
+        return format!(r#"{{"error":"worker_suffixes len {n_workers} out of 1..={}"}}"#, engine::MAX_BATCH);
+    }
+    for &tid in &prefix {
+        if (tid as usize) >= eng.n_vocab {
+            return format!(r#"{{"error":"prefix token id {tid} >= vocab {}"}}"#, eng.n_vocab);
+        }
+    }
+    for (wi, s) in suffixes.iter().enumerate() {
+        for &tid in s {
+            if (tid as usize) >= eng.n_vocab {
+                return format!(r#"{{"error":"worker {wi} token id {tid} >= vocab {}"}}"#, eng.n_vocab);
+            }
+        }
+    }
+    let max_suffix = suffixes.iter().map(|s| s.len()).max().unwrap_or(0);
+    if prefix.len() + max_suffix + 1 > eng.max_ctx {
+        return format!(r#"{{"error":"prefix+suffix exceeds max_ctx {}"}}"#, eng.max_ctx);
+    }
+
+    let max_tokens = json_get_f64(body, "max_tokens")
+        .map(|v| v as usize)
+        .unwrap_or(eng.max_ctx - prefix.len() - max_suffix);
+    let temp = json_get_f64(body, "temperature").map(|v| v as f32).unwrap_or(0.0);
+    let top_p = json_get_f64(body, "top_p").map(|v| v as f32).unwrap_or(0.95);
+    let top_k = json_get_f64(body, "top_k").map(|v| v as usize).unwrap_or(64);
+    let min_p = json_get_f64(body, "min_p").map(|v| v as f32).unwrap_or(0.05);
+    let seed = json_get_f64(body, "seed").map(|v| v as u64).unwrap_or(42);
+    let stop_tokens = json_get_u32_array(body, "stop_tokens").unwrap_or_else(|| vec![TOK_EOS, TOK_EOT]);
+    let think_budget: Option<usize> = json_get_f64(body, "think_budget").map(|v| v.max(0.0) as usize);
+    let think_close_tokens = json_get_u32_array(body, "think_close_tokens").unwrap_or_default();
+    for &tid in &think_close_tokens {
+        if (tid as usize) >= eng.n_vocab {
+            return format!(r#"{{"error":"think_close_tokens id {tid} >= vocab {}"}}"#, eng.n_vocab);
+        }
+    }
+    let max_gen = max_tokens.min(eng.max_ctx.saturating_sub(prefix.len() + max_suffix));
+
+    // Reuse exact prefix KV + Turn-Start Checkpoint cache (identical to /generate)
+    let mut lcp_cur = 0usize;
+    let max_lcp_cur = cached_tokens.len().min(prefix.len().saturating_sub(1));
+    while lcp_cur < max_lcp_cur && cached_tokens[lcp_cur] == prefix[lcp_cur] {
+        lcp_cur += 1;
+    }
+    let can_reuse_cur = lcp_cur > 0
+        && eng.can_rewind(lcp_cur)
+        && df.as_ref().map_or(true, |d| d.can_rewind(lcp_cur));
+
+    let mut lcp_ckpt = 0usize;
+    let max_lcp_ckpt = ckpt_tokens.len().min(prefix.len().saturating_sub(1));
+    while lcp_ckpt < max_lcp_ckpt && ckpt_tokens[lcp_ckpt] == prefix[lcp_ckpt] {
+        lcp_ckpt += 1;
+    }
+    let ckpt_prefix_intact = !ckpt_tokens.is_empty()
+        && eng_ckpt.pos == ckpt_tokens.len()
+        && eng_ckpt.pos <= eng.pos
+        && cached_tokens.len() >= ckpt_tokens.len()
+        && cached_tokens[..ckpt_tokens.len()] == ckpt_tokens[..];
+    let can_reuse_ckpt = ckpt_prefix_intact
+        && lcp_ckpt > 0
+        && eng_ckpt.can_rewind(lcp_ckpt)
+        && df.as_ref().map_or(true, |d| df_ckpt.can_rewind(lcp_ckpt, d.swa, d.swa_cap));
+
+    let t_pre = Instant::now();
+    let start_idx = if can_reuse_cur && (!can_reuse_ckpt || lcp_cur >= lcp_ckpt) {
+        eng.rewind(lcp_cur);
+        if let Some(d) = df.as_mut() { d.rewind(lcp_cur); }
+        cached_tokens.truncate(lcp_cur);
+        lcp_cur
+    } else if can_reuse_ckpt {
+        eng.restore_checkpoint(eng_ckpt);
+        if let Some(d) = df.as_mut() { d.restore_checkpoint(df_ckpt); }
+        eng.rewind(lcp_ckpt);
+        if let Some(d) = df.as_mut() { d.rewind(lcp_ckpt); }
+        cached_tokens.clear();
+        cached_tokens.extend_from_slice(&ckpt_tokens[..lcp_ckpt]);
+        lcp_ckpt
+    } else {
+        eng.reset();
+        if let Some(d) = df.as_mut() { d.reset(); }
+        cached_tokens.clear();
+        ckpt_tokens.clear();
+        eng_ckpt.clear();
+        df_ckpt.clear();
+        0
+    };
+
+    let bs = engine::MAX_BATCH;
+    let mut p_off = start_idx;
+    let inject_start = df.as_ref().map_or(usize::MAX, |d| prefix.len().saturating_sub(d.swa_cap));
+    let need_prefix_logits = suffixes.iter().any(|s| s.is_empty());
+    while p_off < prefix.len() {
+        let end = (p_off + bs).min(prefix.len());
+        let is_last = end == prefix.len();
+        let need_inject = df.is_some() && end > inject_start;
+        let p0 = eng.pos;
+        let lmode = if is_last && need_prefix_logits { 1 } else { 0 };
+        eng.forward_batch(&prefix[p_off..end], lmode, need_inject);
+        if let Some(d) = df.as_mut() {
+            if need_inject {
+                d.inject(&eng.tap_buf, p0, end - p_off);
+            } else {
+                d.skip_prefill(end - p_off);
+            }
+        }
+        p_off = end;
+    }
+    cached_tokens.extend_from_slice(&prefix[start_idx..]);
+    eng.save_checkpoint(eng_ckpt);
+    if let Some(d) = df.as_ref() { d.save_checkpoint(df_ckpt); }
+    ckpt_tokens.clear();
+    ckpt_tokens.extend_from_slice(&prefix);
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+    let prefix_logits_copy: Vec<f32> = if need_prefix_logits { eng.logits().to_vec() } else { Vec::new() };
+    let base_think = MuseThinkState::from_prompt(&prefix, tok);
+
+    let mut rngs: Vec<Rng> = (0..n_workers)
+        .map(|w| Rng::new(seed.wrapping_add((w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))))
+        .collect();
+    let mut gens: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
+    let mut finish_reasons: Vec<&'static str> = vec!["length"; n_workers];
+    let mut pending_next: Vec<u32> = vec![0; n_workers];
+    let mut think_states: Vec<MuseThinkState> = vec![base_think; n_workers];
+    let mut think_toks: Vec<usize> = vec![0; n_workers];
+    let mut think_closed: Vec<bool> = vec![false; n_workers];
+    let mut force_q: Vec<std::collections::VecDeque<u32>> = vec![std::collections::VecDeque::new(); n_workers];
+    let mut active_slots: Vec<u32> = Vec::with_capacity(n_workers);
+
+    let maybe_close_think = |w: usize,
+                             think_states: &[MuseThinkState],
+                             think_toks: &[usize],
+                             think_closed: &mut [bool],
+                             force_q: &mut [std::collections::VecDeque<u32>]| {
+        if let Some(b) = think_budget {
+            if !think_closed[w] && think_states[w].in_think && think_toks[w] >= b && !think_close_tokens.is_empty() {
+                think_closed[w] = true;
+                for &ct in &think_close_tokens {
+                    force_q[w].push_back(ct);
+                }
+            }
+        }
+    };
+
+    let t_dec = Instant::now();
+    if max_gen > 0 {
+        for w in 0..n_workers {
+            if suffixes[w].is_empty() {
+                // Handle think_budget == Some(0) if prefix already opened to=self
+                maybe_close_think(w, &think_states, &think_toks, &mut think_closed, &mut force_q);
+                let first = if let Some(ft) = force_q[w].pop_front() {
+                    ft
+                } else {
+                    sample_logits(&prefix_logits_copy, temp, top_k, top_p, min_p, &mut rngs[w])
+                };
+                gens[w].push(first);
+                let was_in_think = think_states[w].in_think;
+                think_states[w].feed(first, tok);
+                if was_in_think && think_states[w].in_think {
+                    think_toks[w] += 1;
+                }
+                maybe_close_think(w, &think_states, &think_toks, &mut think_closed, &mut force_q);
+                if stop_tokens.contains(&first) {
+                    finish_reasons[w] = "stop";
+                } else if gens[w].len() < max_gen {
+                    pending_next[w] = first;
+                    active_slots.push(w as u32);
+                }
+            } else {
+                active_slots.push(w as u32);
+            }
+        }
+    }
+
+    let max_tail = (max_suffix + max_gen + 2).min(eng.max_ctx.saturating_sub(prefix.len())).max(1);
+    let mut steps = 0usize;
+    let mut total_gen_toks: usize = gens.iter().map(|g| g.len()).sum();
+
+    if !active_slots.is_empty() {
+        let mut swarm = eng.init_swarm(n_workers, max_tail);
+        let mut step_toks: Vec<u32> = Vec::with_capacity(n_workers);
+        let mut next_active: Vec<u32> = Vec::with_capacity(n_workers);
+
+        while !active_slots.is_empty() && swarm.step < swarm.max_tail {
+            if swarm.step >= swarm.global_cap && !eng.try_grow_swarm(&mut swarm) {
+                break;
+            }
+            let t = swarm.step;
+            step_toks.clear();
+            for &s in &active_slots {
+                let w = s as usize;
+                let tok_in = if t < suffixes[w].len() {
+                    let st = suffixes[w][t];
+                    think_states[w].feed(st, tok);
+                    if t + 1 == suffixes[w].len() {
+                        maybe_close_think(w, &think_states, &think_toks, &mut think_closed, &mut force_q);
+                    }
+                    st
+                } else {
+                    pending_next[w]
+                };
+                step_toks.push(tok_in);
+            }
+
+            eng.forward_swarm_step_slots(&mut swarm, &active_slots, &step_toks, None);
+            steps += 1;
+
+            next_active.clear();
+            for (idx, &s) in active_slots.iter().enumerate() {
+                let w = s as usize;
+                if t + 1 < suffixes[w].len() {
+                    next_active.push(s);
+                    continue;
+                }
+                let nt = if let Some(ft) = force_q[w].pop_front() {
+                    ft
+                } else {
+                    sample_logits(swarm.logits_slot(idx), temp, top_k, top_p, min_p, &mut rngs[w])
+                };
+                gens[w].push(nt);
+                total_gen_toks += 1;
+                let was_in_think = think_states[w].in_think;
+                think_states[w].feed(nt, tok);
+                if was_in_think && think_states[w].in_think {
+                    think_toks[w] += 1;
+                }
+                maybe_close_think(w, &think_states, &think_toks, &mut think_closed, &mut force_q);
+                if stop_tokens.contains(&nt) {
+                    finish_reasons[w] = "stop";
+                } else if gens[w].len() >= max_gen {
+                    finish_reasons[w] = "length";
+                } else {
+                    pending_next[w] = nt;
+                    next_active.push(s);
+                }
+            }
+            std::mem::swap(&mut active_slots, &mut next_active);
+        }
+    }
+
+    let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    let agg_tps = if decode_ms > 0.0 { total_gen_toks as f64 / (decode_ms / 1000.0) } else { 0.0 };
+    eprintln!(
+        "[muse-metal swarm] workers={} prefix={} (cached={}, prefill={:.1}ms) steps={} gen_tok={} ({:.1}ms, {:.1} agg tok/s)",
+        n_workers, prefix.len(), start_idx, prefill_ms, steps, total_gen_toks, decode_ms, agg_tps
+    );
+
+    let mut out = String::with_capacity(total_gen_toks * 7 + n_workers * 64 + 128);
+    out.push_str(r#"{"workers":["#);
+    for w in 0..n_workers {
+        if w > 0 { out.push(','); }
+        out.push_str(r#"{"tokens":["#);
+        for (i, &id) in gens[w].iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str(&id.to_string());
+        }
+        out.push_str(&format!(r#"],"finish_reason":"{}"}}"#, finish_reasons[w]));
+    }
+    out.push_str(&format!(
+        r#"],"prefix_tokens":{},"cached_tokens":{},"prefill_ms":{:.2},"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2}}}"#,
+        prefix.len(), start_idx, prefill_ms, decode_ms, steps, total_gen_toks, agg_tps
+    ));
+    out
 }

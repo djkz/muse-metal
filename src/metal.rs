@@ -104,9 +104,12 @@ impl Gpu {
         p
     }
 
-    pub fn buffer(&self, len: usize) -> Buf {
+    pub fn try_buffer(&self, len: usize) -> Option<Buf> {
         self.dev.newBufferWithLength_options(len.max(16), MTLResourceOptions::StorageModeShared)
-            .expect("alloc buffer")
+    }
+
+    pub fn buffer(&self, len: usize) -> Buf {
+        self.try_buffer(len).expect("alloc buffer")
     }
 
     pub fn buffer_with(&self, data: &[u8]) -> Buf {
