@@ -44,7 +44,7 @@ const DF_KERNELS: &[&str] = &[
 #[repr(C)] struct DfConvArgs { in_off: u32, dyn_off: u32, out_off: u32, res_off: u32, base_off: u32, e: u32, m_tokens: u32, group_size: u32, kernel_sz: u32, side: u32, add_res: u32 }
 #[repr(C)] struct DfInjectKvArgs { k_off: u32, v_off: u32, kn_off: u32, kv_off_lo: u32, kv_off_hi: u32, kv_cap: u32, pos0: u32, nkv: u32, hd: u32, rope_theta: f32, eps: f32 }
 #[repr(C)] struct DfQkRopeArgs { q_off: u32, k_off: u32, qn_off: u32, kn_off: u32, pos0: u32, nh: u32, nkv: u32, hd: u32, rope_theta: f32, eps: f32 }
-#[repr(C)] struct DfSdpaArgs { q_off: u32, k_off: u32, v_off: u32, out_off: u32, scratch_off: u32, kv_off_lo: u32, kv_off_hi: u32, kv_cap: u32, swa: u32, pos0: u32, b_len: u32, nh: u32, nkv: u32, hd: u32, causal: u32, scale: f32 }
+#[repr(C)] struct DfSdpaArgs { q_off: u32, k_off: u32, v_off: u32, out_off: u32, scratch_off: u32, kv_off_lo: u32, kv_off_hi: u32, kv_cap: u32, swa: u32, pos0: u32, b_len: u32, nh: u32, nkv: u32, hd: u32, causal: u32, min_valid_pos: u32, scale: f32 }
 #[repr(C)] struct DfSwigluArgs { gate_off: u32, up_off: u32, out_off: u32, n: u32 }
 #[repr(C)] struct DfLmHeadArgs { w_lo: u32, w_hi: u32, row_bytes: u32, ty: u32, in_off: u32, rows: u32, cols: u32, m_out: u32, logit_scale: f32, softcap: f32 }
 #[repr(C)] struct DfSoftcapArgs { n: u32, logit_scale: f32, softcap: f32 }
@@ -384,8 +384,8 @@ impl DFlash2 {
     }
 
     pub fn can_rewind(&self, new_pos: usize) -> bool {
-        if new_pos > self.injected_pos { return false; }
-        let oldest_req = new_pos.saturating_sub(self.swa - 1);
+        if new_pos > self.injected_pos || new_pos < self.min_valid_pos { return false; }
+        let oldest_req = new_pos.saturating_sub(self.swa - 1).max(self.min_valid_pos);
         let oldest_kept = self.max_written_pos.saturating_sub(self.swa_cap).max(self.min_valid_pos);
         oldest_req >= oldest_kept
     }
@@ -598,9 +598,9 @@ impl DFlash2 {
                 kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
                 kv_cap: self.swa_cap as u32, swa: self.swa as u32, pos0: pos0 as u32,
                 b_len: b as u32, nh: self.nh as u32, nkv: self.nkv as u32, hd: self.hd as u32,
-                causal: u32::from(self.causal), scale,
+                causal: u32::from(self.causal), min_valid_pos: self.min_valid_pos as u32, scale,
             };
-            if pos0 >= 64 {
+            if pos0.saturating_sub(self.min_valid_pos) >= 64 {
                 enc.pso(&self.p_sdpa_splitk);
                 enc.bytes(&sa, 5);
                 enc.dispatch((self.nkv, b.div_ceil(2), 8), 2 * gqa * 32);

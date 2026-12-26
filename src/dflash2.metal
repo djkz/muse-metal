@@ -360,7 +360,7 @@ constant uint DF_SPLITS = 8u;
 
 struct DfSdpaArgs {
     uint q_off, k_off, v_off, out_off, scratch_off;
-    uint kv_off_lo, kv_off_hi, kv_cap, swa, pos0, b_len, nh, nkv, hd, causal;
+    uint kv_off_lo, kv_off_hi, kv_cap, swa, pos0, b_len, nh, nkv, hd, causal, min_valid_pos;
     float scale;
 };
 
@@ -379,7 +379,7 @@ kernel void k_df_sdpa(
     const uint q_base = t * (a.nh * 128u) + h * 128u + lane * 4u;
     const float4 qd = *(device const float4 *) (A + a.q_off + q_base) * a.scale;
 
-    const uint start_p = (pos >= a.swa) ? (pos - a.swa + 1u) : 0u;
+    const uint start_p = max((pos >= a.swa) ? (pos - a.swa + 1u) : 0u, a.min_valid_pos);
     const ulong kv_base = (ulong(a.kv_off_hi) << 32) | ulong(a.kv_off_lo);
     const ulong stride_pos = (ulong)(a.nkv * 128u);
     const ulong v_slab = kv_base + (ulong)a.kv_cap * stride_pos;
@@ -447,8 +447,8 @@ kernel void k_df_sdpa_splitk(
     }
 
     const uint pair_pos0 = a.pos0 + pair * 2u;
-    const uint min_start = (pair_pos0 >= a.swa) ? (pair_pos0 - a.swa + 1u) : 0u;
-    const uint start_p_t = ((a.pos0 + t) >= a.swa) ? (a.pos0 + t - a.swa + 1u) : 0u;
+    const uint min_start = max((pair_pos0 >= a.swa) ? (pair_pos0 - a.swa + 1u) : 0u, a.min_valid_pos);
+    const uint start_p_t = max(((a.pos0 + t) >= a.swa) ? (a.pos0 + t - a.swa + 1u) : 0u, a.min_valid_pos);
     const uint hist_len = (a.pos0 > min_start) ? (a.pos0 - min_start) : 0u;
     const uint p0 = min_start + (sp * hist_len) / DF_SPLITS;
     const uint p1 = min_start + ((sp + 1u) * hist_len) / DF_SPLITS;
