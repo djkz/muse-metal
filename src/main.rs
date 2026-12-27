@@ -1,6 +1,7 @@
 mod dflash2;
 mod engine;
 mod gguf;
+mod kv_snap;
 mod metal;
 mod server;
 mod tokenizer;
@@ -8,6 +9,7 @@ mod unicode_tables;
 
 use dflash2::DFlash2;
 use engine::MuseEngine;
+use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
@@ -21,7 +23,10 @@ fn main() {
     let mut long_bench: bool = false;
     let mut selftest: bool = false;
     let mut selftest_12: bool = false;
+    let mut selftest_13: bool = false;
+    let mut kv_bench: bool = false;
     let mut draft_path: Option<String> = None;
+    let mut kv_dir: Option<PathBuf> = None;
     let mut spec_parity: bool = false;
     let mut bench_think: bool = false;
     let mut serve_mode: bool = false;
@@ -42,6 +47,9 @@ fn main() {
             "--long-bench" => { long_bench = true; }
             "--selftest" => { selftest = true; }
             "--selftest-12" => { selftest_12 = true; }
+            "--selftest-13" => { selftest_13 = true; }
+            "--kv-bench" => { kv_bench = true; }
+            "--kv-dir" => { i += 1; kv_dir = Some(PathBuf::from(&args[i])); }
             "--spec-parity" => { spec_parity = true; }
             "--bench-think" => { bench_think = true; }
             "--swarm-demo" => { swarm_demo = true; }
@@ -59,7 +67,7 @@ fn main() {
     }
 
     let mut eng = MuseEngine::load(&model).expect("load model");
-    if selftest || selftest_12 {
+    if selftest || selftest_12 || selftest_13 {
         let mut df = draft_path.map(|dp| {
             let d = DFlash2::load(&dp, eng.n_vocab, Some(&eng.gpu)).expect("load dflash2");
             assert_eq!(d.target_layers.as_slice(), &engine::DFLASH_TAPS, "DFlash2 target_layers mismatch");
@@ -68,9 +76,20 @@ fn main() {
         if selftest_12 {
             let mut d = df.expect("--selftest-12 requires --draft");
             run_selftest_12_gearshift(&mut eng, &mut d);
+        } else if selftest_13 {
+            run_selftest_13_kv_snapshots(&mut eng, &mut df);
         } else {
-            run_selftest(&mut eng, df.as_mut());
+            run_selftest(&mut eng, &mut df);
         }
+        return;
+    }
+    if kv_bench {
+        let mut df = draft_path.map(|dp| {
+            let d = DFlash2::load(&dp, eng.n_vocab, Some(&eng.gpu)).expect("load dflash2");
+            assert_eq!(d.target_layers.as_slice(), &engine::DFLASH_TAPS, "DFlash2 target_layers mismatch");
+            d
+        });
+        run_kv_bench(&mut eng, &mut df);
         return;
     }
     if long_bench {
@@ -98,7 +117,7 @@ fn main() {
             assert_eq!(d.target_layers.as_slice(), &engine::DFLASH_TAPS, "DFlash2 target_layers mismatch");
             d
         });
-        server::serve(&mut eng, df, port, think_alpha);
+        server::serve(&mut eng, df, port, think_alpha, kv_dir);
         return;
     }
 
@@ -263,7 +282,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
 }
 
-fn run_selftest(eng: &mut MuseEngine, df: Option<&mut DFlash2>) {
+fn run_selftest(eng: &mut MuseEngine, df: &mut Option<DFlash2>) {
     assert!(eng.max_ctx >= 4900, "--selftest requires -c >= 4900 (got {})", eng.max_ctx);
     let prompt: Vec<u32> = (0..32).map(|k| if k == 0 { 200000 } else { 1000 + (k * 73) % 5000 }).collect();
 
@@ -731,11 +750,12 @@ fn run_selftest(eng: &mut MuseEngine, df: Option<&mut DFlash2>) {
     assert!(d_sw11 < 5e-2, "sw11 populated resize diff too high: {d_sw11}");
     println!("[PASS] 11. Dynamic KV Growth (8K->16K), Shrink+SWA-Evict Ckpt (16K->8K), & Unaligned 8K Populated Swarm (16383->16384->24576): grow={d_grow:.6}, shrink={d_shrink:.6}, sw={d_sw11:.6}");
 
-    if let Some(d) = df {
+    if let Some(d) = df.as_mut() {
         run_selftest_12_gearshift(eng, d);
     } else {
         println!("[SKIP] 12. Dynamic B=1 DFlash-2 Gear-Shift (pass --draft <dflash.gguf> to run Selftest #12)");
     }
+    run_selftest_13_kv_snapshots(eng, df);
     println!("ALL SELFTESTS PASSED!");
 }
 
@@ -1919,4 +1939,655 @@ fn run_swarm_private_bench(eng: &mut MuseEngine) {
         let gib = sw.kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         println!("  {:>3} | {:>16} | {:>10.2} | {:>10.1} | {:>10.1} | {:>8.2}", b, "40Ksh+256priv", ms, agg, per_w, gib);
     }
+}
+
+fn assert_logits_bit_exact(a: &[f32], b: &[f32], ctx: &str) {
+    assert_eq!(a.len(), b.len(), "{ctx}: logits len mismatch");
+    for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+        assert_eq!(
+            x.to_bits(),
+            y.to_bits(),
+            "{ctx}: bit mismatch at idx={i} (before={x} [0x{:08x}] != after={y} [0x{:08x}])",
+            x.to_bits(),
+            y.to_bits()
+        );
+    }
+}
+
+fn run_selftest_13_kv_snapshots(eng: &mut MuseEngine, df: &mut Option<DFlash2>) {
+    use kv_snap::{
+        gguf_identity_sha256_with_threads, inspect_kv_snapshot, load_kv_snapshot, save_kv_snapshot,
+        validate_snapshot_name, MNKV_HEADER_BYTES, MNKV_TRAILER_BYTES,
+    };
+    use server::{
+        handle_generate, handle_kv_info, handle_kv_load, handle_kv_save, handle_session_close,
+        handle_session_open, handle_session_step, handle_swarm_generate, sync_prefix_kv,
+        ActiveSession, PromptCache,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("muse-metal-selftest13-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create selftest13 kv_dir");
+
+    let tok = tokenizer::Tokenizer::load(&eng.gguf);
+    let probe_scalar: [u32; 2] = [1421, 2913];
+    let probe_batch8: [u32; 8] = [811, 5022, 1943, 3317, 712, 6044, 2189, 4451];
+
+    let resign_mnkv = |path: &std::path::Path, mutate: &dyn Fn(&mut [u8])| {
+        let mut bytes = std::fs::read(path).expect("read mnkv for mutation");
+        let body_len = bytes.len() - MNKV_TRAILER_BYTES;
+        mutate(&mut bytes[..body_len]);
+        let mut h = kv_snap::Sha256::new();
+        h.update(&bytes[..body_len]);
+        let digest = h.finalize();
+        bytes[body_len..].copy_from_slice(&digest);
+        std::fs::write(path, &bytes).expect("write resigned mnkv");
+    };
+
+    // Helper: capture exact scalar + 8-token batched continuation logits from current live state, then restore via ckpt.
+    let capture_continuations = |eng: &mut MuseEngine,
+                                 ckpt: &engine::MusePromptCheckpoint|
+     -> (Vec<Vec<f32>>, Vec<f32>) {
+        let mut sc = Vec::with_capacity(probe_scalar.len());
+        for &t in &probe_scalar {
+            eng.forward_token(t, true);
+            sc.push(eng.logits().to_vec());
+        }
+        eng.restore_checkpoint(ckpt);
+        eng.forward_batch(&probe_batch8, 1, false);
+        let b8 = eng.logits().to_vec();
+        eng.restore_checkpoint(ckpt);
+        (sc, b8)
+    };
+
+    // 13.0 — Portable Merkle SHA-256 must be identical across worker counts (1, 2, 4, 8)
+    {
+        let gg = df.as_ref().map(|d| d.gguf_ref()).unwrap_or(&eng.gguf);
+        let h1 = gguf_identity_sha256_with_threads(gg, 1);
+        let h2 = gguf_identity_sha256_with_threads(gg, 2);
+        let h4 = gguf_identity_sha256_with_threads(gg, 4);
+        let h8 = gguf_identity_sha256_with_threads(gg, 8);
+        assert_eq!(h1, h2, "Merkle SHA-256 differs between 1 and 2 threads");
+        assert_eq!(h1, h4, "Merkle SHA-256 differs between 1 and 4 threads");
+        assert_eq!(h1, h8, "Merkle SHA-256 differs between 1 and 8 threads");
+        println!("  [13.0] portable Merkle GGUF SHA-256 determinism (threads=1,2,4,8): PASS");
+    }
+
+    // 13.1 — Bit-exact (`to_bits()`) roundtrip across ALL short/mirror/SWA/wrap/8K->16K boundaries!
+    {
+        for &n in &[1usize, 63, 64, 65] {
+            let seq: Vec<u32> = (0..n).map(|k| if k == 0 { 200000 } else { (400 + (k * 37) % 12000) as u32 }).collect();
+            let mut cached = Vec::new();
+            let mut cache = PromptCache::default();
+            let mut pin: Option<PromptCache> = None;
+            let (_, _) = sync_prefix_kv(&seq, eng, df, &mut cached, &mut cache, &mut pin, true).unwrap();
+            let ref_last = eng.logits().to_vec();
+            let name = format!("short_{n}");
+            let sr = save_kv_snapshot(&tmp_dir, &name, &cached, Some(&ref_last), eng, df).unwrap();
+            assert_eq!(sr.tokens, n);
+            let (ref_sc, ref_b8) = capture_continuations(eng, &cache.eng_ckpt);
+
+            // Poison + reload
+            eng.reset();
+            if let Some(d) = df.as_mut() { d.reset(); }
+            let poison: Vec<u32> = (0..128usize).map(|k| if k == 0 { 200000 } else { 7777 + (k * 17) as u32 }).collect();
+            eng.prefill(&poison, 64);
+
+            let lr = load_kv_snapshot(&tmp_dir, &name, eng, df).unwrap();
+            assert_eq!(lr.tokens, seq);
+            assert_logits_bit_exact(&ref_last, eng.logits(), &format!("short_last[{n}]"));
+            let mut load_ckpt = engine::MusePromptCheckpoint::default();
+            eng.save_checkpoint(&mut load_ckpt);
+            let (got_sc, got_b8) = capture_continuations(eng, &load_ckpt);
+            for (k, (r, g)) in ref_sc.iter().zip(got_sc.iter()).enumerate() {
+                assert_logits_bit_exact(r, g, &format!("short_sc{k}[{n}]"));
+            }
+            assert_logits_bit_exact(&ref_b8, &got_b8, &format!("short_batch8[{n}]"));
+        }
+
+        // Incremental sweep capturing exact live references at EVERY SWA/ring/dynamic-KV boundary!
+        let boundaries: &[usize] = &[2047, 2048, 2049, 2559, 2560, 2561, 2623, 2624, 3100, 8191, 8192, 8193, 9000];
+        let long_seq: Vec<u32> = (0..9000usize)
+            .map(|k| if k == 0 { 200000 } else { (600 + (k * 53) % 25000) as u32 })
+            .collect();
+        let mut cached = Vec::new();
+        let mut cache = PromptCache::default();
+        let mut pin: Option<PromptCache> = None;
+        let mut saved_refs: Vec<(usize, String, Vec<f32>, Vec<Vec<f32>>, Vec<f32>)> = Vec::new();
+        let mut ref_draft_3100: Option<(Vec<u32>, [u32; 16], [u32; 16])> = None;
+
+        for &n in boundaries {
+            let (_, _) = sync_prefix_kv(&long_seq[..n], eng, df, &mut cached, &mut cache, &mut pin, true).unwrap();
+            let ref_last = eng.logits().to_vec();
+            let name = format!("pos_{n}");
+            let sr = save_kv_snapshot(&tmp_dir, &name, &cached, Some(&ref_last), eng, df).unwrap();
+            assert_eq!(sr.swa_rows, n.min(engine::SWA_CAP));
+            if n == 3100 {
+                if let Some(d) = df.as_ref() {
+                    let t = d.draft_tree(&eng.w_buf, eng.emb, eng.out_w, 1234, n);
+                    ref_draft_3100 = Some((t.toks, t.depth, t.mask));
+                }
+            }
+            let (ref_sc, ref_b8) = capture_continuations(eng, &cache.eng_ckpt);
+            // Re-sync draft checkpoint so next incremental step stays valid
+            if let Some(d) = df.as_mut() {
+                if cache.df_ckpt.is_valid() {
+                    d.restore_checkpoint(&cache.df_ckpt);
+                }
+            }
+            saved_refs.push((n, name, ref_last, ref_sc, ref_b8));
+        }
+
+        // Reload EVERY SINGLE saved boundary (forcing shrink 16K->8K before 9000) and verify bit-exact parity!
+        for (n, name, ref_last, ref_sc, ref_b8) in &saved_refs {
+            eng.reset();
+            if let Some(d) = df.as_mut() { d.reset(); }
+            let _ = eng.try_shrink_kv_to(64);
+            let lr = load_kv_snapshot(&tmp_dir, name, eng, df).unwrap();
+            assert_eq!(lr.tokens.len(), *n);
+            if *n >= 8193 {
+                assert!(eng.global_kv_cap >= 16384, "n={n} load must grow global_kv_cap >= 16384");
+            }
+            assert_logits_bit_exact(ref_last, eng.logits(), &format!("boundary_last[{n}]"));
+            let mut load_ckpt = engine::MusePromptCheckpoint::default();
+            eng.save_checkpoint(&mut load_ckpt);
+            let (got_sc, got_b8) = capture_continuations(eng, &load_ckpt);
+            for (k, (r, g)) in ref_sc.iter().zip(got_sc.iter()).enumerate() {
+                assert_logits_bit_exact(r, g, &format!("boundary_sc{k}[{n}]"));
+            }
+            assert_logits_bit_exact(ref_b8, &got_b8, &format!("boundary_batch8[{n}]"));
+
+            // Positive warm DFlash-2 restoration verification at wrapped pos=3100!
+            if *n == 3100 {
+                if let Some(ref ref_dt) = ref_draft_3100 {
+                    assert!(lr.has_draft_kv && lr.draft_restored, "expected warm draft_restored=true at pos=3100");
+                    let d = df.as_ref().unwrap();
+                    let t = d.draft_tree(&eng.w_buf, eng.emb, eng.out_w, 1234, *n);
+                    assert_eq!((t.toks, t.depth, t.mask), *ref_dt, "warm draft_tree mismatch after pos=3100 load");
+                }
+            }
+        }
+        println!("  [13.1] bit-exact (to_bits) scalar+batch8 parity across all 17 boundaries + warm draft tree: PASS");
+    }
+
+    // 13.2 — SWA rewind floor (N-513 allow / N-514 reject), 601-tok eviction, cross-ckpt invalidation, & missing-logits kv_id!
+    {
+        let lr = load_kv_snapshot(&tmp_dir, "pos_3100", eng, df).expect("load pos_3100");
+        assert_eq!(lr.swa_rows, engine::SWA_CAP);
+        assert_eq!(eng.swa_valid_from, 3100 - engine::SWA_CAP);
+        // For N=3100, SWA=2048, SWA_CAP=2560: oldest_kept=540, oldest_req(2587)=540 (allow), oldest_req(2586)=539 (reject)
+        assert!(eng.can_rewind(3100 - 1));
+        assert!(eng.can_rewind(3100 - 20));
+        assert!(eng.can_rewind(3100 - 512));
+        assert!(eng.can_rewind(3100 - 513), "N-513 has oldest_req=540==oldest_kept=540 (must allow)");
+        assert!(!eng.can_rewind(3100 - 514), "N-514 has oldest_req=539<oldest_kept=540 (must reject)");
+
+        // Compact 2048-row SWA floor (`swa_valid_from = 3100 - 2048 = 1052`)
+        let orig_floor = eng.swa_valid_from;
+        eng.swa_valid_from = 3100 - engine::SWA;
+        assert!(eng.can_rewind(3099));
+        assert!(!eng.can_rewind(3098), "compact 2048-row SWA must reject unsafe rewind to 3098");
+        eng.swa_valid_from = orig_floor;
+
+        // Append 601 tokens past pos_3100 -> evicts live SWA, verify pinned restore hits 0 forwards + bit-exact logits!
+        let mut cached = lr.tokens.clone();
+        let mut cache = PromptCache::default();
+        let mut pin = Some(PromptCache::default());
+        {
+            let ps = pin.as_mut().unwrap();
+            assert!(eng.try_save_checkpoint(&mut ps.eng_ckpt));
+            if let Some(d) = df.as_ref() {
+                assert!(d.try_save_checkpoint(&mut ps.df_ckpt));
+            }
+            ps.tokens = lr.tokens.clone();
+            ps.last_logits = lr.last_logits.clone();
+            ps.kv_id = Some(lr.kv_id.clone());
+        }
+        let ref_3100_logits = lr.last_logits.clone().unwrap();
+        let extra_601: Vec<u32> = (0..601usize).map(|k| (3000 + k) as u32).collect();
+        let mut extended = lr.tokens.clone();
+        extended.extend_from_slice(&extra_601);
+        let (c_ext, _) = sync_prefix_kv(&extended, eng, df, &mut cached, &mut cache, &mut pin, true).unwrap();
+        assert_eq!(c_ext, 3100);
+        assert!(!eng.can_rewind(3100));
+        assert!(pin.as_ref().unwrap().eng_ckpt.can_rewind(3100));
+
+        // Exact restore of shorter pin (3100) MUST invalidate longer Turn-Start cache (3701)!
+        let (c_back, ms_back) = sync_prefix_kv(&lr.tokens, eng, df, &mut cached, &mut cache, &mut pin, true).unwrap();
+        assert_eq!(c_back, 3100);
+        assert!(cache.tokens.is_empty(), "restoring shorter pin must invalidate longer Turn-Start cache");
+        assert_logits_bit_exact(&ref_3100_logits, eng.logits(), "post_eviction_exact_restore");
+
+        // Inverse cross-invalidation: Turn-Start cache has A (64), save longer A+B (80) as pin -> exact A must invalidate pin!
+        let seq_a: Vec<u32> = (0..64usize).map(|k| if k == 0 { 200000 } else { (1100 + k * 9) as u32 }).collect();
+        let mut seq_ab = seq_a.clone();
+        seq_ab.extend((0..16u32).map(|k| 4400 + k));
+        let _ = sync_prefix_kv(&seq_a, eng, df, &mut cached, &mut cache, &mut pin, true).unwrap();
+        let (c_s, r_s) = handle_kv_save(
+            r#"{"name":"pin_ab_nologits"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &None,
+        );
+        assert_eq!(c_s, 200, "save A failed: {r_s}");
+        // Extend live KV to A+B without updating Turn-Start cache (simulating generation), then save A+B as pin
+        eng.prefill(&seq_ab[64..], 16);
+        cached.extend_from_slice(&seq_ab[64..]);
+        let (c_sab, _) = handle_kv_save(
+            r#"{"name":"pin_ab_longer"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &None,
+        );
+        assert_eq!(c_sab, 200);
+        assert_eq!(pin.as_ref().unwrap().tokens.len(), 80);
+        // Now exact request for shorter A restores Turn-Start cache (64) -> MUST invalidate longer pin (80)!
+        let (c_a, _) = sync_prefix_kv(&seq_a, eng, df, &mut cached, &mut cache, &mut pin, true).unwrap();
+        assert_eq!(c_a, 64);
+        assert!(pin.as_ref().map_or(true, |p| p.tokens.is_empty()), "exact Turn-Start restore must invalidate longer pin");
+
+        // Missing-logits snapshot (`FLAG_HAS_LOGITS == 0`) must NOT self-invalidate its own `kv_id` on exact `/generate`!
+        let _ = save_kv_snapshot(&tmp_dir, "nologits_64", &seq_a, None, eng, df).unwrap();
+        let (c_nl, _) = handle_kv_load(
+            r#"{"name":"nologits_64"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &None,
+        );
+        assert_eq!(c_nl, 200);
+        let nl_id = pin.as_ref().and_then(|p| p.kv_id.clone()).unwrap();
+        let nl_req = format!(r#"{{"kv_id":"{nl_id}","max_tokens":4,"temperature":0.0,"seed":42}}"#);
+        let (c_nl1, r_nl1) = handle_generate(&nl_req, eng, df, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        assert_eq!(c_nl1, 200, "first generate on missing-logits kv_id failed: {r_nl1}");
+        let (c_nl2, r_nl2) = handle_generate(&nl_req, eng, df, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        assert_eq!(c_nl2, 200, "second generate on refreshed missing-logits kv_id failed: {r_nl2}");
+        assert!(r_nl2.contains(r#""cached_tokens":64"#), "refreshed kv_id should now hit cached_tokens=64: {r_nl2}");
+        println!("  [13.2] SWA floor (N-513/N-514), 601-tok eviction, cross-ckpt invalidation & missing-logits kv_id (ms={ms_back:.2}): PASS");
+    }
+
+    // 13.3 — Draft decoupling: matching, missing, and mismatched draft MUST NOT force full target prefill!
+    if df.is_some() {
+        let mut no_df: Option<DFlash2> = None;
+        let lr_nodf = load_kv_snapshot(&tmp_dir, "pos_3100", eng, &mut no_df).expect("load without draft");
+        assert!(lr_nodf.has_draft_kv && !lr_nodf.draft_restored);
+
+        let src_p = tmp_dir.join("pos_3100.mnkv");
+        let mis_p = tmp_dir.join("pos_3100_misdraft.mnkv");
+        std::fs::copy(&src_p, &mis_p).expect("copy snap for misdraft");
+        resign_mnkv(&mis_p, &|hdr_and_body| {
+            hdr_and_body[56] ^= 0xAA; // flip draft_sha256 byte 0
+        });
+        let info_mis = inspect_kv_snapshot(&tmp_dir, "pos_3100_misdraft", eng, df).expect("inspect misdraft");
+        assert!(info_mis.compatible_model && info_mis.has_draft_kv && !info_mis.compatible_draft);
+
+        let lr_mis = load_kv_snapshot(&tmp_dir, "pos_3100_misdraft", eng, df).expect("load misdraft");
+        assert!(lr_mis.has_draft_kv && !lr_mis.draft_restored);
+        let mut cached = lr_mis.tokens.clone();
+        let mut cache = PromptCache::default();
+        let mut pin = Some(PromptCache::default());
+        {
+            let ps = pin.as_mut().unwrap();
+            assert!(eng.try_save_checkpoint(&mut ps.eng_ckpt));
+            assert!(df.as_ref().unwrap().try_save_checkpoint(&mut ps.df_ckpt));
+            ps.tokens = lr_mis.tokens.clone();
+            ps.last_logits = lr_mis.last_logits.clone();
+            ps.kv_id = Some(lr_mis.kv_id.clone());
+        }
+        let (c_id, _) = sync_prefix_kv(&lr_mis.tokens, eng, df, &mut cached, &mut cache, &mut pin, true).unwrap();
+        assert_eq!(c_id, 3100, "cold draft must NOT invalidate identical target KV reuse");
+        let mut app = lr_mis.tokens.clone();
+        app.extend_from_slice(&[111, 222, 333]);
+        let (c_app, _) = sync_prefix_kv(&app, eng, df, &mut cached, &mut cache, &mut pin, true).unwrap();
+        assert_eq!(c_app, 3100, "cold draft must NOT invalidate appended target KV reuse");
+        let mut div = lr_mis.tokens[..3099].to_vec();
+        div.push(999);
+        let (c_div, _) = sync_prefix_kv(&div, eng, df, &mut cached, &mut cache, &mut pin, true).unwrap();
+        assert_eq!(c_div, 3099, "cold draft must NOT invalidate N-1 target KV rewind");
+        println!("  [13.3] draft decoupling (matching/missing/mismatched -> 0 cold prefills): PASS");
+    }
+
+    // 13.4 — HTTP handlers: /kv/info, /kv/load, exact token parity, B=2->1 gear-shift after load, /session/* + 409 + valid JSON!
+    {
+        let mut cached = Vec::new();
+        let mut cache = PromptCache::default();
+        let mut pin: Option<PromptCache> = None;
+        let mut active_sess: Option<ActiveSession> = None;
+        let mut next_sid = 1u64;
+
+        let (c403, _) = handle_kv_info(r#"{"name":"pos_3100"}"#, None, eng, df);
+        assert_eq!(c403, 403);
+
+        let (c_info, r_info) = handle_kv_info(r#"{"name":"pos_3100"}"#, Some(&tmp_dir), eng, df);
+        assert_eq!(c_info, 200, "kv/info failed: {r_info}");
+        assert!(r_info.contains(r#""compatible_model":true"#));
+
+        let (c_load, r_load) = handle_kv_load(
+            r#"{"name":"pos_3100"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &active_sess,
+        );
+        assert_eq!(c_load, 200, "kv/load failed: {r_load}");
+        let kv_id = pin.as_ref().and_then(|p| p.kv_id.clone()).unwrap();
+        let pos_3100_toks = cached.clone();
+
+        let extract_json_u64 = |resp: &str, key: &str| -> u64 {
+            let pat = format!(r#""{key}":"#);
+            let a = resp.find(&pat).unwrap_or_else(|| panic!("missing key {key} in {resp}")) + pat.len();
+            let b = resp[a..].find(|c: char| !c.is_ascii_digit()).unwrap_or(resp.len() - a);
+            resp[a..a + b].parse::<u64>().unwrap()
+        };
+        let tok_slice = |resp: &str| -> String {
+            let a = resp.find(r#""tokens":["#).unwrap();
+            let b = resp[a..].find(']').unwrap();
+            resp[a..a + b + 1].to_string()
+        };
+
+        // Capture independent live greedy 10-token reference from fresh live prefill (no snapshot!),
+        // then compare against reloaded kv_id generation (proves real parity, not self-consistency!).
+        let live_ref_toks = {
+            eng.reset();
+            if let Some(d) = df.as_mut() { d.reset(); }
+            let mut lc = Vec::new();
+            let mut lch = PromptCache::default();
+            let mut lpin: Option<PromptCache> = None;
+            let mut req = String::from(r#"{"tokens":["#);
+            for (i, &t) in pos_3100_toks.iter().enumerate() {
+                if i > 0 { req.push(','); }
+                req.push_str(&t.to_string());
+            }
+            req.push_str(r#"],"max_tokens":10,"temperature":0.0,"seed":42}"#);
+            let (cl, rl) = handle_generate(&req, eng, df, &tok, &mut lc, &mut lch, &mut lpin, 0.0);
+            assert_eq!(cl, 200);
+            tok_slice(&rl)
+        };
+
+        // Reload snapshot via /kv/load and assert kv_id greedy generation matches independent live reference!
+        let (c_load2, _) = handle_kv_load(
+            r#"{"name":"pos_3100"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &active_sess,
+        );
+        assert_eq!(c_load2, 200);
+        let g1_req = format!(r#"{{"kv_id":"{kv_id}","max_tokens":10,"temperature":0.0,"seed":42}}"#);
+        let (c_g1, r_g1) = handle_generate(&g1_req, eng, df, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        assert_eq!(c_g1, 200);
+        assert!(r_g1.contains(r#""cached_tokens":3100"#));
+        assert_eq!(tok_slice(&r_g1), live_ref_toks, "kv_id greedy tokens must match independent live prefill!");
+
+        // Malformed suffix_tokens (both non-array and empty-element `[1,,2]`) must return HTTP 400!
+        let bad_suf = format!(r#"{{"kv_id":"{kv_id}","suffix_tokens":"not_an_array","max_tokens":4}}"#);
+        assert_eq!(handle_generate(&bad_suf, eng, df, &tok, &mut cached, &mut cache, &mut pin, 0.0).0, 400);
+        let bad_suf2 = format!(r#"{{"kv_id":"{kv_id}","suffix_tokens":[1,,2],"max_tokens":4}}"#);
+        assert_eq!(handle_generate(&bad_suf2, eng, df, &tok, &mut cached, &mut cache, &mut pin, 0.0).0, 400);
+
+        // /swarm_generate via kv_id with deterministic straggler: use a real prose suffix for worker 1
+        // so w0 and w1 first tokens differ, stop w0 on its 1st token -> assert b1_tail_tokens > 0, tree_rounds > 0, fallback_count == 0!
+        let w1_suf = tok.encode("\nQuestion: What is 2 + 2?\nAnswer: The sum of 2 and 2 is ", false);
+        let w1_suf_json: String = w1_suf.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+        let probe_sw = format!(
+            r#"{{"kv_id":"{kv_id}","worker_suffixes":[[],[{w1_suf_json}]],"max_tokens":1,"temperature":0.0,"seed":42}}"#
+        );
+        let (c_psw, r_psw) = handle_swarm_generate(&probe_sw, eng, df, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        assert_eq!(c_psw, 200);
+        let first_two: Vec<u32> = r_psw
+            .match_indices(r#""tokens":["#)
+            .map(|(pos, _)| {
+                let a = pos + 10;
+                let b = r_psw[a..].find(']').unwrap();
+                r_psw[a..a + b].parse::<u32>().unwrap()
+            })
+            .collect();
+        assert_eq!(first_two.len(), 2);
+        assert_ne!(first_two[0], first_two[1], "probed workers must emit distinct first tokens for deterministic gear-shift");
+        let w0_first_tok = first_two[0];
+        let gs_sw = format!(
+            r#"{{"kv_id":"{kv_id}","worker_suffixes":[[],[{w1_suf_json}]],"max_tokens":20,"temperature":0.0,"seed":42,"stop_tokens":[{w0_first_tok}]}}"#
+        );
+        let (c_sw, r_sw) = handle_swarm_generate(&gs_sw, eng, df, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        assert_eq!(c_sw, 200, "kv_id swarm_generate failed: {r_sw}");
+        assert_eq!(extract_json_u64(&r_sw, "cached_tokens"), 3100);
+        if df.is_some() {
+            assert!(extract_json_u64(&r_sw, "b1_tail_tokens") > 0, "expected b1_tail_tokens > 0: {r_sw}");
+            assert!(extract_json_u64(&r_sw, "tree_rounds") > 0, "expected tree_rounds > 0: {r_sw}");
+            assert_eq!(extract_json_u64(&r_sw, "fallback_count"), 0, "expected fallback_count == 0: {r_sw}");
+        }
+
+        // /session/open via kv_id -> 409 active-session guards -> active session still usable!
+        let so_req = format!(r#"{{"kv_id":"{kv_id}","max_workers":4}}"#);
+        let (c_so, r_so) = handle_session_open(&so_req, eng, df, &mut cached, &mut cache, &mut pin, &mut active_sess, &mut next_sid);
+        assert_eq!(c_so, 200, "kv_id session/open failed: {r_so}");
+        assert!(r_so.contains(r#""cached_tokens":3100"#));
+
+        let (c_load409, _) = handle_kv_load(
+            r#"{"name":"pos_3100"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &active_sess,
+        );
+        assert_eq!(c_load409, 409);
+        let (c_save409, _) = handle_kv_save(
+            r#"{"name":"blocked","tokens":[200000,10,20]}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &active_sess,
+        );
+        assert_eq!(c_save409, 409);
+
+        let st_req = r#"{"session_id":1,"slots":[0,1],"tails":[[500,501],[600,601]],"max_tokens":4,"temperature":0.0}"#;
+        let r_st = handle_session_step(st_req, eng, df, &mut cached, &mut cache, &mut pin, &mut active_sess);
+        assert!(!r_st.contains(r#""error""#), "session/step failed after 409: {r_st}");
+        let r_cl = handle_session_close(r#"{"session_id":1}"#, &mut active_sess);
+        assert!(r_cl.contains(r#""closed":true"#));
+
+        // Unrelated prompt invalidates kv_id -> stale kv_id returns 409 with valid JSON (no unescaped inner quotes!)
+        let (c_unrel, _) = handle_generate(
+            r#"{"tokens":[200000,9999,8888],"max_tokens":2,"temperature":0.0}"#,
+            eng, df, &tok, &mut cached, &mut cache, &mut pin, 0.0,
+        );
+        assert_eq!(c_unrel, 200);
+        let (c_stale, r_stale) = handle_generate(&g1_req, eng, df, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        assert_eq!(c_stale, 409);
+        assert!(r_stale.starts_with(r#"{"error":""#) && r_stale.ends_with(r#""}"#));
+        assert_eq!(r_stale.matches('"').count(), 4, "409 error JSON must have exactly 4 quotes: {r_stale}");
+        println!("  [13.4] HTTP /kv/*, kv_id parity, B=2->1 gear-shift, /session/* & valid-JSON 409 guards: PASS");
+    }
+
+    // 13.5 — Transactional rollback across corruption, model mismatch, KV OOM, ckpt OOM, & cold-prefill OOM!
+    {
+        for bad in ["", "../escape", ".hidden", "a/b", "foo..bar"] {
+            assert!(validate_snapshot_name(bad).is_err());
+        }
+
+        // Load short_64 via handle_kv_load so we have full live eng + df + cached_tokens + pinned_snap
+        let mut cached = Vec::new();
+        let mut cache = PromptCache::default();
+        let mut pin: Option<PromptCache> = None;
+        let (c_g, _) = handle_kv_load(
+            r#"{"name":"short_64"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &None,
+        );
+        assert_eq!(c_g, 200);
+        let guard_kv_id = pin.as_ref().and_then(|p| p.kv_id.clone()).unwrap();
+        let guard_tokens = cached.clone();
+        let guard_pos = eng.pos;
+        let guard_logits = eng.logits().to_vec();
+        let guard_df_pos = df.as_ref().map(|d| d.injected_pos);
+        let (guard_sc, guard_b8) = capture_continuations(eng, &pin.as_ref().unwrap().eng_ckpt);
+        eng.install_logits(&guard_logits);
+
+        let verify_guard_intact = |eng: &mut MuseEngine,
+                                   df: &Option<DFlash2>,
+                                   cached: &[u32],
+                                   pin: &Option<PromptCache>,
+                                   label: &str| {
+            assert_eq!(eng.pos, guard_pos, "{label}: eng.pos mutated");
+            assert_eq!(cached, guard_tokens.as_slice(), "{label}: cached_tokens mutated");
+            assert_eq!(df.as_ref().map(|d| d.injected_pos), guard_df_pos, "{label}: draft pos mutated");
+            assert_eq!(pin.as_ref().and_then(|p| p.kv_id.as_deref()), Some(guard_kv_id.as_str()), "{label}: pin lost");
+            assert_logits_bit_exact(&guard_logits, eng.logits(), &format!("{label}_logits"));
+            let (sc, b8) = capture_continuations(eng, &pin.as_ref().unwrap().eng_ckpt);
+            for (k, (r, g)) in guard_sc.iter().zip(sc.iter()).enumerate() {
+                assert_logits_bit_exact(r, g, &format!("{label}_sc{k}"));
+            }
+            assert_logits_bit_exact(&guard_b8, &b8, &format!("{label}_b8"));
+            eng.install_logits(&guard_logits);
+        };
+
+        let src_bytes = std::fs::read(tmp_dir.join("short_64.mnkv")).unwrap();
+
+        // (a) Truncated file
+        std::fs::write(tmp_dir.join("bad_trunc.mnkv"), &src_bytes[..src_bytes.len() - 7]).unwrap();
+        assert_eq!(handle_kv_load(r#"{"name":"bad_trunc"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &None).0, 400);
+        verify_guard_intact(eng, df, &cached, &pin, "after_trunc");
+
+        // (b) Trailing byte
+        let mut with_trail = src_bytes.clone();
+        with_trail.push(0x42);
+        std::fs::write(tmp_dir.join("bad_trail.mnkv"), &with_trail).unwrap();
+        assert_eq!(handle_kv_load(r#"{"name":"bad_trail"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &None).0, 400);
+        verify_guard_intact(eng, df, &cached, &pin, "after_trail");
+
+        // (c) Single bit-flip in payload
+        let mut flipped = src_bytes.clone();
+        let mid = MNKV_HEADER_BYTES + (flipped.len() - MNKV_HEADER_BYTES - MNKV_TRAILER_BYTES) / 2;
+        flipped[mid] ^= 0x01;
+        std::fs::write(tmp_dir.join("bad_flip.mnkv"), &flipped).unwrap();
+        assert_eq!(handle_kv_load(r#"{"name":"bad_flip"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &None).0, 400);
+        verify_guard_intact(eng, df, &cached, &pin, "after_flip");
+
+        // (d) Mismatched model SHA-256
+        let mismodel_p = tmp_dir.join("bad_model.mnkv");
+        std::fs::write(&mismodel_p, &src_bytes).unwrap();
+        resign_mnkv(&mismodel_p, &|buf| { buf[24] ^= 0xFF; });
+        assert!(!inspect_kv_snapshot(&tmp_dir, "bad_model", eng, df).unwrap().compatible_model);
+        assert_eq!(handle_kv_load(r#"{"name":"bad_model"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &None).0, 400);
+        verify_guard_intact(eng, df, &cached, &pin, "after_bad_model");
+
+        // (e) Forced KV buffer OOM on /kv/load -> full prior state & continuation intact!
+        eng.fail_kv_grow = true;
+        assert_eq!(handle_kv_load(r#"{"name":"pos_9000"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &None).0, 400);
+        eng.fail_kv_grow = false;
+        verify_guard_intact(eng, df, &cached, &pin, "after_kv_oom");
+
+        // (f) Forced target checkpoint OOM on /kv/load -> full prior state & kv_id intact!
+        eng.fail_ckpt_alloc = true;
+        assert_eq!(handle_kv_load(r#"{"name":"pos_3100"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &None).0, 400);
+        eng.fail_ckpt_alloc = false;
+        verify_guard_intact(eng, df, &cached, &pin, "after_ckpt_oom");
+
+        // (g) True cold-prefill OOM (`big_unrel[0] != 200000` so common_prefix_len == 0 -> ReuseSrc::None -> try_prepare_fresh_kv!)
+        let big_unrel: Vec<u32> = (0..9000usize).map(|k| if k == 0 { 12345 } else { (9000 + (k * 13) % 5000) as u32 }).collect();
+        eng.fail_kv_grow = true;
+        assert!(sync_prefix_kv(&big_unrel, eng, df, &mut cached, &mut cache, &mut pin, true).is_err());
+        eng.fail_kv_grow = false;
+        verify_guard_intact(eng, df, &cached, &pin, "after_cold_prefill_oom");
+
+        // (h) Unwritable/nonexistent kv_dir & directory-at-destination on /kv/save fail BEFORE mutating live engine!
+        let bad_dir = tmp_dir.join("does_not_exist_dir");
+        assert_eq!(handle_kv_save(r#"{"name":"x","tokens":[12345,111,222,333]}"#, Some(&bad_dir), eng, df, &mut cached, &mut cache, &mut pin, &None).0, 500);
+        verify_guard_intact(eng, df, &cached, &pin, "after_save_baddir");
+        std::fs::create_dir_all(tmp_dir.join("dir_dest.mnkv")).unwrap();
+        assert_eq!(handle_kv_save(r#"{"name":"dir_dest","tokens":[12345,111,222,333]}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut pin, &None).0, 500);
+        verify_guard_intact(eng, df, &cached, &pin, "after_save_dirdest");
+
+        // (i) Forced pin checkpoint OOM on /kv/save starting from pinned_snap = None -> returns 500 (never 200 with broken kv_id!)
+        let mut empty_pin: Option<PromptCache> = None;
+        eng.fail_ckpt_alloc = true;
+        let (c_s500, _) = handle_kv_save(
+            r#"{"name":"blocked_ckpt"}"#, Some(&tmp_dir), eng, df, &mut cached, &mut cache, &mut empty_pin, &None,
+        );
+        eng.fail_ckpt_alloc = false;
+        assert_eq!(c_s500, 500, "kv/save with failed pin ckpt alloc must return 500");
+        assert!(!tmp_dir.join("blocked_ckpt.mnkv").exists(), "failed preflight save must not publish file");
+
+        println!("  [13.5] full transactional rollback (corruption/mismatch/KV-OOM/ckpt-OOM/cold-OOM/save-preflight): PASS");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    println!("[PASS] 13. Portable Bit-Exact KV Snapshots (.mnkv, /kv/*, kv_id)");
+}
+
+fn run_kv_bench(eng: &mut MuseEngine, df: &mut Option<DFlash2>) {
+    use kv_snap::{load_kv_snapshot, save_kv_snapshot};
+    use server::{sync_prefix_kv, PromptCache};
+
+    let tmp_dir = std::env::temp_dir().join(format!("muse-metal-kvbench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create kvbench dir");
+
+    // Pre-warm lazy GGUF Merkle SHA-256 once (reported explicitly)
+    let t_id = Instant::now();
+    let _ = kv_snap::engine_model_sha256(eng);
+    if let Some(d) = df.as_mut() {
+        let _ = kv_snap::draft_model_sha256(d);
+    }
+    let id_ms = t_id.elapsed().as_secs_f64() * 1000.0;
+
+    println!("\n=== Muse-Metal Portable KV Snapshot Benchmark (.mnkv v1, streaming SHA-256) ===");
+    println!("One-time lazy GGUF Merkle SHA-256 identity: {:.1} ms", id_ms);
+    println!(
+        "\n[Part A: Real End-to-End Prefill vs .mnkv Save/Load (draft={}, saved logits)]",
+        if df.is_some() { "warm DFlash-2" } else { "none" }
+    );
+    println!(
+        "  {:>8} | {:>9} | {:>10} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9}",
+        "Tokens", "Size MiB", "Prefill ms", "Save ms", "Load1 ms", "Load2 ms", "Sample us", "NextF ms", "Speedup"
+    );
+
+    for &n_tok in &[4_096usize, 16_384] {
+        let toks: Vec<u32> = (0..n_tok)
+            .map(|k| if k == 0 { 200000 } else { (500 + (k * 41) % 20000) as u32 })
+            .collect();
+        eng.reset();
+        if let Some(d) = df.as_mut() { d.reset(); }
+        let _ = eng.try_shrink_kv_to(64);
+        let mut cached = Vec::new();
+        let mut cache = PromptCache::default();
+        let mut pin: Option<PromptCache> = None;
+        let (_, prefill_ms) = sync_prefix_kv(&toks, eng, df, &mut cached, &mut cache, &mut pin, true).unwrap();
+        let ref_logits = eng.logits().to_vec();
+        let name = format!("real_{n_tok}");
+        let sr = save_kv_snapshot(&tmp_dir, &name, &cached, Some(&ref_logits), eng, df).unwrap();
+
+        eng.reset();
+        if let Some(d) = df.as_mut() { d.reset(); }
+        let _ = eng.try_shrink_kv_to(64);
+        let lr1 = load_kv_snapshot(&tmp_dir, &name, eng, df).unwrap();
+        assert_logits_bit_exact(&ref_logits, eng.logits(), &format!("bench_real_{n_tok}"));
+
+        eng.reset();
+        if let Some(d) = df.as_mut() { d.reset(); }
+        let _ = eng.try_shrink_kv_to(64);
+        let lr2 = load_kv_snapshot(&tmp_dir, &name, eng, df).unwrap();
+
+        // Direct 0-forward first-token argmax from restored logits vs next-token forward pass
+        let t_samp = Instant::now();
+        let (first_tok, _) = eng.argmax();
+        let samp_us = t_samp.elapsed().as_secs_f64() * 1e6;
+        let t_fwd = Instant::now();
+        eng.forward_token(first_tok, true);
+        let next_fwd_ms = t_fwd.elapsed().as_secs_f64() * 1000.0;
+
+        let speedup = prefill_ms / lr2.load_ms.max(0.001);
+        println!(
+            "  {:>8} | {:>9.1} | {:>10.1} | {:>9.1} | {:>9.1} | {:>9.1} | {:>9.1} | {:>9.1} | {:>8.1}x",
+            n_tok,
+            sr.bytes as f64 / (1024.0 * 1024.0),
+            prefill_ms,
+            sr.save_ms,
+            lr1.load_ms,
+            lr2.load_ms,
+            samp_us,
+            next_fwd_ms,
+            speedup
+        );
+    }
+
+    // Part B: 100K-token synthetic Global-NoPE I/O + SHA-256 throughput (explicitly labeled synthetic!)
+    println!("\n[Part B: 100K-Token Snapshot I/O + Streaming SHA-256 Bandwidth (synthetic tiled KV, no prefill extrapolation)]");
+    let seed_len = 4096usize;
+    let seed_toks: Vec<u32> = (0..seed_len)
+        .map(|k| if k == 0 { 200000 } else { (500 + (k * 41) % 20000) as u32 })
+        .collect();
+    eng.reset();
+    if let Some(d) = df.as_mut() { d.reset(); }
+    eng.prefill(&seed_toks, 64);
+    eng.tile_kv_to(100_000);
+    let full_100k: Vec<u32> = (0..100_000usize).map(|k| seed_toks[k % seed_len]).collect();
+    let sr100 = save_kv_snapshot(&tmp_dir, "io_100k", &full_100k, None, eng, df).unwrap();
+    eng.reset();
+    let _ = eng.try_shrink_kv_to(64);
+    let lr100_1 = load_kv_snapshot(&tmp_dir, "io_100k", eng, df).unwrap();
+    eng.reset();
+    let _ = eng.try_shrink_kv_to(64);
+    let lr100_2 = load_kv_snapshot(&tmp_dir, "io_100k", eng, df).unwrap();
+    let gib = sr100.bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    println!(
+        "  100,000 tok | {:.2} GiB | save {:.1} ms ({:.2} GiB/s) | load1 {:.1} ms ({:.2} GiB/s) | load2 {:.1} ms ({:.2} GiB/s)",
+        gib,
+        sr100.save_ms, gib / (sr100.save_ms / 1000.0),
+        lr100_1.load_ms, gib / (lr100_1.load_ms / 1000.0),
+        lr100_2.load_ms, gib / (lr100_2.load_ms / 1000.0),
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

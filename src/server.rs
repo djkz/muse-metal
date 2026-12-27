@@ -1,17 +1,25 @@
 //! Zero-dependency HTTP/1.1 token-ID inference RPC server for Muse-Glimmer-1.5 + DFlash-2.
 //! Endpoints:
-//!   GET  /health      -> {"status":"ok"}
-//!   POST /tokenize    -> {"text":"..."} -> {"tokens":[...]}
-//!   POST /detokenize  -> {"tokens":[...]} -> {"text":"..."}
-//!   POST /generate    -> {"tokens":[...],"max_tokens":N,"temperature":T,"top_p":P,"top_k":K,"seed":S,"stop_tokens":[...]}
-//!                        -> {"tokens":[...],"prompt_tokens":...,"cached_tokens":...,"completion_tokens":...,
-//!                            "prefill_ms":...,"decode_ms":...,"rounds":...,"mean_acc":...,"finish_reason":"..."}
+//!   GET  /health            -> {"status":"ok"}
+//!   POST /tokenize          -> {"text":"..."} -> {"tokens":[...]}
+//!   POST /detokenize        -> {"tokens":[...]} -> {"text":"..."}
+//!   POST /generate          -> {"tokens":[...]} or {"kv_id":"...","suffix_tokens":[...]} -> generation
+//!   POST /swarm_generate    -> {"prefix_tokens":[...]} or {"kv_id":"..."} + {"worker_suffixes":[[...],...]}
+//!   POST /session/open      -> {"prefix_tokens":[...]} or {"kv_id":"..."} + {"max_workers":N}
+//!   POST /session/step      -> {"session_id":ID,"slots":[...],"tails":[[...],...]}
+//!   POST /session/drop_slot -> {"session_id":ID,"slot":S}
+//!   POST /session/close     -> {"session_id":ID}
+//!   POST /kv/save           -> {"name":"...","tokens":[...optional...]} (requires --kv-dir)
+//!   POST /kv/load           -> {"name":"..."} (requires --kv-dir)
+//!   POST /kv/info           -> {"name":"..."} (requires --kv-dir)
 
 use crate::dflash2::{DFlash2, DraftCheckpoint};
 use crate::engine::{self, MuseEngine, MusePromptCheckpoint};
+use crate::kv_snap;
 use crate::tokenizer::Tokenizer;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub(crate) struct Rng(u64);
@@ -204,10 +212,31 @@ pub(crate) fn sample_logits(logits: &[f32], temp: f32, top_k: usize, top_p: f32,
 }
 
 #[derive(Default)]
-struct PromptCache {
-    tokens: Vec<u32>,
-    eng_ckpt: MusePromptCheckpoint,
-    df_ckpt: DraftCheckpoint,
+pub(crate) struct PromptCache {
+    pub(crate) tokens: Vec<u32>,
+    pub(crate) eng_ckpt: MusePromptCheckpoint,
+    pub(crate) df_ckpt: DraftCheckpoint,
+    pub(crate) last_logits: Option<Vec<f32>>,
+    pub(crate) kv_id: Option<String>,
+}
+
+impl PromptCache {
+    pub(crate) fn clear_meta(&mut self) {
+        self.tokens.clear();
+        self.eng_ckpt.clear();
+        self.df_ckpt.clear();
+        self.last_logits = None;
+        self.kv_id = None;
+    }
+
+    pub(crate) fn is_intact(&self, eng: &MuseEngine, cached_tokens: &[u32]) -> bool {
+        !self.tokens.is_empty()
+            && self.eng_ckpt.is_valid()
+            && self.eng_ckpt.pos == self.tokens.len()
+            && self.eng_ckpt.pos <= eng.pos
+            && cached_tokens.len() >= self.tokens.len()
+            && cached_tokens[..self.tokens.len()] == self.tokens[..]
+    }
 }
 
 fn common_prefix_len(a: &[u32], b: &[u32], limit: usize) -> usize {
@@ -219,70 +248,236 @@ fn common_prefix_len(a: &[u32], b: &[u32], limit: usize) -> usize {
     i
 }
 
-/// Synchronize `eng` + `df` + `cached_tokens` to `prompt` using live KV or the 0.2ms SWA+DFlash2
-/// Turn-Start Checkpoint, then update the Turn-Start Checkpoint. Returns `(cached_prefix_len, prefill_ms)`.
-fn sync_prefix_kv(
+fn restore_draft_or_cold(
+    df: &mut Option<DFlash2>,
+    ckpt: Option<&DraftCheckpoint>,
+    target_pos: usize,
+) {
+    let Some(d) = df.as_mut() else { return; };
+    if let Some(c) = ckpt {
+        if c.is_valid() && c.can_rewind(target_pos, d.swa, d.swa_cap) {
+            d.restore_checkpoint(c);
+            if target_pos < d.injected_pos {
+                d.rewind(target_pos);
+            }
+            return;
+        }
+    } else if d.can_rewind(target_pos) {
+        if target_pos < d.injected_pos {
+            d.rewind(target_pos);
+        }
+        return;
+    }
+    d.reset();
+    d.skip_prefill(target_pos);
+}
+
+fn invalidate_beyond(writable_pos: usize, cache: &mut PromptCache, pinned_snap: &mut Option<PromptCache>) {
+    if cache.tokens.len() > writable_pos {
+        cache.clear_meta();
+    }
+    if let Some(ps) = pinned_snap.as_mut() {
+        if ps.tokens.len() > writable_pos {
+            ps.clear_meta();
+        }
+    }
+}
+
+/// Synchronize `eng` + `df` + `cached_tokens` to `prompt` using:
+///   1) Exact zero-prefill fast path (live or Turn-Start/Pinned Checkpoint + saved `last_logits`),
+///   2) Prefix reuse from live KV, Turn-Start Checkpoint, or Pinned Snapshot Checkpoint
+///      (target eligibility is strictly decoupled from DFlash-2 so cold draft NEVER forces a full prefill!),
+///   3) Transactional cold prefill fallback (preflights KV allocation before discarding prior state).
+/// Returns `(cached_prefix_len, prefill_ms)`.
+pub(crate) fn sync_prefix_kv(
     prompt: &[u32],
     eng: &mut MuseEngine,
     df: &mut Option<DFlash2>,
     cached_tokens: &mut Vec<u32>,
     cache: &mut PromptCache,
+    pinned_snap: &mut Option<PromptCache>,
     need_last_logits: bool,
 ) -> Result<(usize, f64), &'static str> {
-    let max_lcp = if need_last_logits { prompt.len().saturating_sub(1) } else { prompt.len() };
-    let lcp_cur = common_prefix_len(cached_tokens, prompt, max_lcp);
-    let can_reuse_cur = lcp_cur > 0
-        && eng.can_rewind(lcp_cur)
-        && df.as_ref().map_or(true, |d| d.can_rewind(lcp_cur));
-
-    let lcp_ckpt = common_prefix_len(&cache.tokens, prompt, max_lcp);
-    let ckpt_intact = !cache.tokens.is_empty()
-        && cache.eng_ckpt.pos == cache.tokens.len()
-        && cache.eng_ckpt.pos <= eng.pos
-        && cached_tokens.len() >= cache.tokens.len()
-        && cached_tokens[..cache.tokens.len()] == cache.tokens[..];
-    let can_reuse_ckpt = ckpt_intact
-        && lcp_ckpt > 0
-        && cache.eng_ckpt.can_rewind(lcp_ckpt)
-        && df.as_ref().map_or(true, |d| cache.df_ckpt.can_rewind(lcp_ckpt, d.swa, d.swa_cap));
-
     let t_pre = Instant::now();
-    let start_idx = if can_reuse_cur && (!can_reuse_ckpt || lcp_cur >= lcp_ckpt) {
-        if !eng.try_grow_kv(prompt.len()) {
-            return Err("kv buffer allocation failed during prompt prefill");
+
+    let cache_intact = cache.is_intact(eng, cached_tokens);
+    let pin_intact = pinned_snap.as_ref().map_or(false, |ps| ps.is_intact(eng, cached_tokens));
+    if pinned_snap.is_some() && !pin_intact {
+        if let Some(ps) = pinned_snap.as_mut() {
+            ps.clear_meta();
         }
-        if lcp_cur < eng.pos {
-            eng.rewind(lcp_cur);
-            if let Some(d) = df.as_mut() { d.rewind(lcp_cur); }
-            cached_tokens.truncate(lcp_cur);
+    }
+
+    // ---- 1. Exact-match zero-prefill fast path (0 forward passes, bit-exact logits!) ----
+    if !prompt.is_empty() {
+        // 1a. Live engine already sits at exact `prompt` with valid logits (if required)
+        if cached_tokens.as_slice() == prompt
+            && eng.pos == prompt.len()
+            && (!need_last_logits || eng.has_valid_logits())
+        {
+            // Any checkpoint extending past `prompt.len()` will be overwritten once caller decodes!
+            invalidate_beyond(prompt.len(), cache, pinned_snap);
+            restore_draft_or_cold(df, None, prompt.len());
+            if cache.tokens != prompt || cache.eng_ckpt.pos != prompt.len() {
+                if eng.try_save_checkpoint(&mut cache.eng_ckpt) {
+                    if let Some(d) = df.as_ref() {
+                        if !d.try_save_checkpoint(&mut cache.df_ckpt) {
+                            cache.df_ckpt.clear();
+                        }
+                    } else {
+                        cache.df_ckpt.clear();
+                    }
+                    cache.tokens.clear();
+                    cache.tokens.extend_from_slice(prompt);
+                    cache.last_logits = if eng.has_valid_logits() { Some(eng.logits().to_vec()) } else { None };
+                    cache.kv_id = None;
+                }
+            } else if need_last_logits && cache.last_logits.is_none() && eng.has_valid_logits() {
+                cache.last_logits = Some(eng.logits().to_vec());
+            }
+            return Ok((prompt.len(), t_pre.elapsed().as_secs_f64() * 1000.0));
         }
-        lcp_cur
-    } else if can_reuse_ckpt {
-        if !eng.try_grow_kv(prompt.len()) {
-            return Err("kv buffer allocation failed during prompt prefill");
+
+        // 1b. Turn-Start Checkpoint exact match
+        if cache_intact
+            && cache.tokens.as_slice() == prompt
+            && (!need_last_logits || cache.last_logits.is_some())
+        {
+            eng.restore_checkpoint(&cache.eng_ckpt);
+            restore_draft_or_cold(df, Some(&cache.df_ckpt), prompt.len());
+            if need_last_logits {
+                eng.install_logits(cache.last_logits.as_ref().unwrap());
+            }
+            cached_tokens.clear();
+            cached_tokens.extend_from_slice(prompt);
+            // Invalidate any longer pinned snapshot whose Global NoPE ownership extends past `prompt.len()`.
+            invalidate_beyond(prompt.len(), cache, pinned_snap);
+            return Ok((prompt.len(), t_pre.elapsed().as_secs_f64() * 1000.0));
         }
-        eng.restore_checkpoint(&cache.eng_ckpt);
-        if let Some(d) = df.as_mut() { d.restore_checkpoint(&cache.df_ckpt); }
-        if lcp_ckpt < cache.eng_ckpt.pos {
-            eng.rewind(lcp_ckpt);
-            if let Some(d) = df.as_mut() { d.rewind(lcp_ckpt); }
+
+        // 1c. Pinned Snapshot Checkpoint exact match (survives arbitrary generations past the snapshot!)
+        if pin_intact {
+            let ps = pinned_snap.as_ref().unwrap();
+            if ps.tokens.as_slice() == prompt && (!need_last_logits || ps.last_logits.is_some()) {
+                eng.restore_checkpoint(&ps.eng_ckpt);
+                restore_draft_or_cold(df, Some(&ps.df_ckpt), prompt.len());
+                if need_last_logits {
+                    eng.install_logits(ps.last_logits.as_ref().unwrap());
+                }
+                cached_tokens.clear();
+                cached_tokens.extend_from_slice(prompt);
+                // Invalidate any longer Turn-Start checkpoint whose Global NoPE ownership extends past `prompt.len()`.
+                invalidate_beyond(prompt.len(), cache, pinned_snap);
+                return Ok((prompt.len(), t_pre.elapsed().as_secs_f64() * 1000.0));
+            }
         }
-        cached_tokens.clear();
-        cached_tokens.extend_from_slice(&cache.tokens[..lcp_ckpt]);
-        lcp_ckpt
+    }
+
+    // ---- 2. Prefix reuse selection (Target KV eligibility strictly decoupled from DFlash-2!) ----
+    let max_lcp = if need_last_logits { prompt.len().saturating_sub(1) } else { prompt.len() };
+
+    let lcp_cur = common_prefix_len(cached_tokens, prompt, max_lcp);
+    let can_reuse_cur = lcp_cur > 0 && eng.can_rewind(lcp_cur);
+
+    let lcp_ckpt = if cache_intact { common_prefix_len(&cache.tokens, prompt, max_lcp) } else { 0 };
+    let can_reuse_ckpt = cache_intact && lcp_ckpt > 0 && cache.eng_ckpt.can_rewind(lcp_ckpt);
+
+    let lcp_pin = if pin_intact {
+        common_prefix_len(&pinned_snap.as_ref().unwrap().tokens, prompt, max_lcp)
     } else {
-        eng.reset();
-        if let Some(d) = df.as_mut() { d.reset(); }
-        cached_tokens.clear();
-        cache.tokens.clear();
-        cache.eng_ckpt.clear();
-        cache.df_ckpt.clear();
-        // Reclaim unused Global NoPE KV headroom immediately on fresh prompt reset before prefilling!
-        let _ = eng.try_shrink_kv_to(prompt.len());
-        if !eng.try_grow_kv(prompt.len()) {
-            return Err("kv buffer allocation failed during prompt prefill");
-        }
         0
+    };
+    let can_reuse_pin = pin_intact
+        && lcp_pin > 0
+        && pinned_snap.as_ref().unwrap().eng_ckpt.can_rewind(lcp_pin);
+
+    // Pick the longest reusable target prefix (tie-break: live > turn-start ckpt > pinned snap)
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ReuseSrc { None, Live, Cache, Pin }
+    let mut best_src = ReuseSrc::None;
+    let mut best_lcp = 0usize;
+    if can_reuse_cur && lcp_cur > best_lcp {
+        best_src = ReuseSrc::Live;
+        best_lcp = lcp_cur;
+    }
+    if can_reuse_ckpt && lcp_ckpt > best_lcp {
+        best_src = ReuseSrc::Cache;
+        best_lcp = lcp_ckpt;
+    }
+    if can_reuse_pin && lcp_pin > best_lcp {
+        best_src = ReuseSrc::Pin;
+        best_lcp = lcp_pin;
+    }
+
+    // Special case (P0.5): if a loaded pinned snapshot had `FLAG_HAS_LOGITS == 0` and caller requests
+    // the exact pinned prompt with `need_last_logits == true`, we replay only the final token `[N-1]`
+    // and then refresh the pinned checkpoint + logits so `kv_id` stays valid instead of self-invalidating!
+    let refresh_pin_kv_id: Option<String> = if need_last_logits && pin_intact {
+        let ps = pinned_snap.as_ref().unwrap();
+        if ps.tokens.as_slice() == prompt && ps.last_logits.is_none() {
+            ps.kv_id.clone()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let start_idx = match best_src {
+        ReuseSrc::Live => {
+            if !eng.try_grow_kv(prompt.len()) {
+                return Err("kv buffer allocation failed during prompt prefill");
+            }
+            if best_lcp < eng.pos {
+                eng.rewind(best_lcp);
+                cached_tokens.truncate(best_lcp);
+            }
+            restore_draft_or_cold(df, None, best_lcp);
+            invalidate_beyond(best_lcp, cache, pinned_snap);
+            best_lcp
+        }
+        ReuseSrc::Cache => {
+            if !eng.try_grow_kv(prompt.len()) {
+                return Err("kv buffer allocation failed during prompt prefill");
+            }
+            eng.restore_checkpoint(&cache.eng_ckpt);
+            if best_lcp < cache.eng_ckpt.pos {
+                eng.rewind(best_lcp);
+            }
+            restore_draft_or_cold(df, Some(&cache.df_ckpt), best_lcp);
+            cached_tokens.clear();
+            cached_tokens.extend_from_slice(&cache.tokens[..best_lcp]);
+            invalidate_beyond(best_lcp, cache, pinned_snap);
+            best_lcp
+        }
+        ReuseSrc::Pin => {
+            if !eng.try_grow_kv(prompt.len()) {
+                return Err("kv buffer allocation failed during prompt prefill");
+            }
+            let ps = pinned_snap.as_ref().unwrap();
+            eng.restore_checkpoint(&ps.eng_ckpt);
+            if best_lcp < ps.eng_ckpt.pos {
+                eng.rewind(best_lcp);
+            }
+            restore_draft_or_cold(df, Some(&ps.df_ckpt), best_lcp);
+            cached_tokens.clear();
+            cached_tokens.extend_from_slice(&ps.tokens[..best_lcp]);
+            invalidate_beyond(best_lcp, cache, pinned_snap);
+            best_lcp
+        }
+        ReuseSrc::None => {
+            // Transactional cold preflight: allocate new KV buffer BEFORE discarding prior live state!
+            if !eng.try_prepare_fresh_kv(prompt.len()) {
+                return Err("kv buffer allocation failed during prompt prefill");
+            }
+            if let Some(d) = df.as_mut() { d.reset(); }
+            cached_tokens.clear();
+            cache.clear_meta();
+            if let Some(ps) = pinned_snap.as_mut() {
+                ps.clear_meta();
+            }
+            0
+        }
     };
 
     let bs = engine::MAX_BATCH;
@@ -307,43 +502,76 @@ fn sync_prefix_kv(
     if start_idx < prompt.len() {
         cached_tokens.extend_from_slice(&prompt[start_idx..]);
     }
-    if cache.tokens != prompt || cache.eng_ckpt.pos != prompt.len() {
+    if start_idx < prompt.len() || cache.tokens != prompt || cache.eng_ckpt.pos != prompt.len() {
         let eng_ok = eng.try_save_checkpoint(&mut cache.eng_ckpt);
-        let df_ok = match df.as_ref() {
-            Some(d) => eng_ok && d.try_save_checkpoint(&mut cache.df_ckpt),
-            None => eng_ok,
-        };
-        if df_ok {
+        if eng_ok {
+            if let Some(d) = df.as_ref() {
+                if !d.try_save_checkpoint(&mut cache.df_ckpt) {
+                    cache.df_ckpt.clear();
+                }
+            } else {
+                cache.df_ckpt.clear();
+            }
             cache.tokens.clear();
             cache.tokens.extend_from_slice(prompt);
+            cache.last_logits = if need_last_logits && eng.has_valid_logits() {
+                Some(eng.logits().to_vec())
+            } else {
+                None
+            };
+            cache.kv_id = None;
         } else {
-            cache.tokens.clear();
-            cache.eng_ckpt.clear();
-            cache.df_ckpt.clear();
+            cache.clear_meta();
+        }
+    } else if need_last_logits && eng.has_valid_logits() {
+        cache.last_logits = Some(eng.logits().to_vec());
+    }
+
+    // If we just reconstructed the final token logits for a missing-logits pinned snapshot,
+    // rebuild `pinned_snap` consistently so `kv_id` remains valid and future exact calls hit 0-forward fast path!
+    if let Some(kv_id) = refresh_pin_kv_id {
+        if let Some(ps) = pinned_snap.as_mut() {
+            if eng.try_save_checkpoint(&mut ps.eng_ckpt) {
+                if let Some(d) = df.as_ref() {
+                    if !d.try_save_checkpoint(&mut ps.df_ckpt) {
+                        ps.df_ckpt.clear();
+                    }
+                } else {
+                    ps.df_ckpt.clear();
+                }
+                ps.tokens.clear();
+                ps.tokens.extend_from_slice(prompt);
+                ps.last_logits = if eng.has_valid_logits() { Some(eng.logits().to_vec()) } else { None };
+                ps.kv_id = Some(kv_id);
+            }
         }
     }
     Ok((start_idx, t_pre.elapsed().as_secs_f64() * 1000.0))
 }
 
-pub fn serve(eng: &mut MuseEngine, mut df: Option<DFlash2>, port: u16, think_alpha: f32) {
+pub fn serve(eng: &mut MuseEngine, mut df: Option<DFlash2>, port: u16, think_alpha: f32, kv_dir: Option<PathBuf>) {
     let tok = Tokenizer::load(&eng.gguf);
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr).expect("bind server port");
     eprintln!(
-        "[muse-metal serve] listening on http://{addr} (ctx={}, draft={}, think_alpha={:.3})",
-        eng.max_ctx, df.is_some(), think_alpha
+        "[muse-metal serve] listening on http://{addr} (ctx={}, draft={}, think_alpha={:.3}, kv_dir={})",
+        eng.max_ctx,
+        df.is_some(),
+        think_alpha,
+        kv_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "disabled".to_string())
     );
 
     let mut cached_tokens: Vec<u32> = Vec::new();
     let mut cache = PromptCache::default();
+    let mut pinned_snap: Option<PromptCache> = None;
     let mut active_session: Option<ActiveSession> = None;
     let mut next_session_id: u64 = 1;
 
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue; };
         let _ = handle_conn(
-            stream, eng, &mut df, &tok, &mut cached_tokens, &mut cache,
-            &mut active_session, &mut next_session_id, think_alpha,
+            stream, eng, &mut df, &tok, &mut cached_tokens, &mut cache, &mut pinned_snap,
+            &mut active_session, &mut next_session_id, think_alpha, kv_dir.as_deref(),
         );
     }
 }
@@ -354,7 +582,7 @@ struct SessionSlotState {
     initialized: bool,
 }
 
-struct ActiveSession {
+pub(crate) struct ActiveSession {
     session_id: u64,
     prefix: Vec<u32>,
     prefix_logits: Vec<f32>,
@@ -634,10 +862,13 @@ fn handle_conn(
     tok: &Tokenizer,
     cached_tokens: &mut Vec<u32>,
     cache: &mut PromptCache,
+    pinned_snap: &mut Option<PromptCache>,
     active_session: &mut Option<ActiveSession>,
     next_session_id: &mut u64,
     think_alpha: f32,
+    kv_dir: Option<&Path>,
 ) -> std::io::Result<()> {
+    const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
     if reader.read_line(&mut req_line)? == 0 { return Ok(()); }
@@ -647,21 +878,40 @@ fn handle_conn(
     }
     let (method, path) = (parts[0], parts[1]);
 
-    let mut content_len: usize = 0;
+    let mut content_len: Option<usize> = None;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line)?;
         let tr = line.trim();
         if tr.is_empty() { break; }
         if let Some((k, v)) = tr.split_once(':') {
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                return write_resp(&mut stream, 400, r#"{"error":"transfer-encoding not supported"}"#);
+            }
             if k.eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+                match v.trim().parse::<usize>() {
+                    Ok(n) => {
+                        if let Some(prev) = content_len {
+                            if prev != n {
+                                return write_resp(&mut stream, 400, r#"{"error":"conflicting content-length headers"}"#);
+                            }
+                        }
+                        content_len = Some(n);
+                    }
+                    Err(_) => return write_resp(&mut stream, 400, r#"{"error":"invalid content-length"}"#),
+                }
             }
         }
     }
+    let content_len = content_len.unwrap_or(0);
+    if content_len > MAX_HTTP_BODY_BYTES {
+        return write_resp(&mut stream, 413, r#"{"error":"request body too large"}"#);
+    }
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
-        reader.read_exact(&mut body)?;
+        if reader.read_exact(&mut body).is_err() {
+            return write_resp(&mut stream, 400, r#"{"error":"truncated request body"}"#);
+        }
     }
     let body_str = String::from_utf8_lossy(&body);
 
@@ -688,19 +938,19 @@ fn handle_conn(
             write_resp(&mut stream, 200, &out)
         }
         ("POST", "/generate") => {
-            let resp = handle_generate(&body_str, eng, df, tok, cached_tokens, cache, think_alpha);
-            write_resp(&mut stream, 200, &resp)
+            let (code, resp) = handle_generate(&body_str, eng, df, tok, cached_tokens, cache, pinned_snap, think_alpha);
+            write_resp(&mut stream, code, &resp)
         }
         ("POST", "/swarm_generate") => {
-            let resp = handle_swarm_generate(&body_str, eng, df, tok, cached_tokens, cache, think_alpha);
-            write_resp(&mut stream, 200, &resp)
+            let (code, resp) = handle_swarm_generate(&body_str, eng, df, tok, cached_tokens, cache, pinned_snap, think_alpha);
+            write_resp(&mut stream, code, &resp)
         }
         ("POST", "/session/open") => {
-            let resp = handle_session_open(&body_str, eng, df, cached_tokens, cache, active_session, next_session_id);
-            write_resp(&mut stream, 200, &resp)
+            let (code, resp) = handle_session_open(&body_str, eng, df, cached_tokens, cache, pinned_snap, active_session, next_session_id);
+            write_resp(&mut stream, code, &resp)
         }
         ("POST", "/session/step") => {
-            let resp = handle_session_step(&body_str, eng, df, cached_tokens, cache, active_session);
+            let resp = handle_session_step(&body_str, eng, df, cached_tokens, cache, pinned_snap, active_session);
             write_resp(&mut stream, 200, &resp)
         }
         ("POST", "/session/drop_slot") => {
@@ -711,7 +961,309 @@ fn handle_conn(
             let resp = handle_session_close(&body_str, active_session);
             write_resp(&mut stream, 200, &resp)
         }
+        ("POST", "/kv/save") => {
+            let (code, resp) = handle_kv_save(&body_str, kv_dir, eng, df, cached_tokens, cache, pinned_snap, active_session);
+            write_resp(&mut stream, code, &resp)
+        }
+        ("POST", "/kv/load") => {
+            let (code, resp) = handle_kv_load(&body_str, kv_dir, eng, df, cached_tokens, cache, pinned_snap, active_session);
+            write_resp(&mut stream, code, &resp)
+        }
+        ("POST", "/kv/info") => {
+            let (code, resp) = handle_kv_info(&body_str, kv_dir, eng, df);
+            write_resp(&mut stream, code, &resp)
+        }
         _ => write_resp(&mut stream, 404, r#"{"error":"not found"}"#),
+    }
+}
+
+fn resolve_prompt_or_kv_id(
+    body: &str,
+    tokens_key: &str,
+    suffix_key: &str,
+    eng: &MuseEngine,
+    cached_tokens: &[u32],
+    pinned_snap: &Option<PromptCache>,
+) -> Result<Vec<u32>, (u16, String)> {
+    if find_json_key(body, "kv_id").is_some() {
+        if find_json_key(body, tokens_key).is_some() {
+            return Err((
+                400,
+                format!(r#"{{"error":"specify either '{}' or 'kv_id', not both"}}"#, tokens_key),
+            ));
+        }
+        let Some(req_id) = json_get_str(body, "kv_id") else {
+            return Err((400, r#"{"error":"invalid kv_id"}"#.to_string()));
+        };
+        let Some(ps) = pinned_snap.as_ref() else {
+            let msg = format!("no loaded snapshot matches kv_id {req_id}");
+            return Err((409, format!(r#"{{"error":{}}}"#, json_escape(&msg))));
+        };
+        if !ps.is_intact(eng, cached_tokens) || ps.kv_id.as_deref() != Some(req_id.as_str()) {
+            let msg = format!("stale or mismatched kv_id {req_id}");
+            return Err((409, format!(r#"{{"error":{}}}"#, json_escape(&msg))));
+        }
+        let suffix = if find_json_key(body, suffix_key).is_some() {
+            match json_get_u32_array(body, suffix_key) {
+                Some(v) => v,
+                None => {
+                    let msg = format!("invalid '{suffix_key}' array");
+                    return Err((400, format!(r#"{{"error":{}}}"#, json_escape(&msg))));
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let mut out = Vec::with_capacity(ps.tokens.len() + suffix.len());
+        out.extend_from_slice(&ps.tokens);
+        out.extend_from_slice(&suffix);
+        return Ok(out);
+    }
+    Ok(json_get_u32_array(body, tokens_key).unwrap_or_default())
+}
+
+pub(crate) fn handle_kv_save(
+    body: &str,
+    kv_dir: Option<&Path>,
+    eng: &mut MuseEngine,
+    df: &mut Option<DFlash2>,
+    cached_tokens: &mut Vec<u32>,
+    cache: &mut PromptCache,
+    pinned_snap: &mut Option<PromptCache>,
+    active_session: &Option<ActiveSession>,
+) -> (u16, String) {
+    let Some(dir) = kv_dir else {
+        return (403, r#"{"error":"KV persistence disabled (start server with --kv-dir <DIR>)"}"#.to_string());
+    };
+    let Some(name) = json_get_str(body, "name") else {
+        return (400, r#"{"error":"missing snapshot 'name'"}"#.to_string());
+    };
+    if let Err(e) = kv_snap::validate_snapshot_name(&name) {
+        return (400, format!(r#"{{"error":{}}}"#, json_escape(&e)));
+    }
+    // Preflight snapshot destination & exclusive temp file BEFORE mutating GPU/KV state!
+    let staged_file = match kv_snap::begin_save_file(dir, &name) {
+        Ok(f) => f,
+        Err(e) => return (500, format!(r#"{{"error":{}}}"#, json_escape(&e))),
+    };
+    // Preflight pin checkpoint allocation BEFORE prefilling/saving so HTTP 200 never returns an unusable kv_id!
+    let mut prealloc_pin_buf: Option<crate::metal::Buf> = None;
+    if active_session.is_none() && !pinned_snap.as_ref().map_or(false, |p| p.eng_ckpt.has_buf()) {
+        if eng.fail_ckpt_alloc {
+            return (500, r#"{"error":"pin checkpoint buffer allocation failed (injected OOM)"}"#.to_string());
+        }
+        let ckpt_bytes = eng.swa_ckpt_bytes();
+        match eng.gpu.try_buffer(ckpt_bytes) {
+            Some(buf) => prealloc_pin_buf = Some(buf),
+            None => return (500, r#"{"error":"pin checkpoint buffer allocation failed"}"#.to_string()),
+        }
+    }
+
+    let mut prefill_ms = 0.0f64;
+    if find_json_key(body, "tokens").is_some() {
+        if active_session.is_some() {
+            return (409, r#"{"error":"cannot prefill/mutate KV via /kv/save with tokens while a session is active"}"#.to_string());
+        }
+        let Some(tokens) = json_get_u32_array(body, "tokens") else {
+            return (400, r#"{"error":"invalid 'tokens' array"}"#.to_string());
+        };
+        if tokens.is_empty() || tokens.len() > eng.max_ctx {
+            return (400, format!(r#"{{"error":"tokens len {} out of 1..={}"}}"#, tokens.len(), eng.max_ctx));
+        }
+        if let Some(&bad) = tokens.iter().find(|&&t| (t as usize) >= eng.n_vocab) {
+            return (400, format!(r#"{{"error":"token id {bad} >= vocab {}"}}"#, eng.n_vocab));
+        }
+        match sync_prefix_kv(&tokens, eng, df, cached_tokens, cache, pinned_snap, true) {
+            Ok((_, ms)) => prefill_ms = ms,
+            Err(msg) => return (500, format!(r#"{{"error":{}}}"#, json_escape(msg))),
+        }
+    } else if cached_tokens.is_empty() || cached_tokens.len() != eng.pos {
+        return (
+            409,
+            format!(
+                r#"{{"error":"no committed KV state to save (cached_tokens={}, eng.pos={})"}}"#,
+                cached_tokens.len(),
+                eng.pos
+            ),
+        );
+    }
+
+    let last_logits_owned: Option<Vec<f32>> = if eng.has_valid_logits() {
+        Some(eng.logits().to_vec())
+    } else if cache.tokens == *cached_tokens && cache.last_logits.is_some() {
+        cache.last_logits.clone()
+    } else if pinned_snap.as_ref().map_or(false, |ps| ps.tokens == *cached_tokens && ps.last_logits.is_some()) {
+        pinned_snap.as_ref().unwrap().last_logits.clone()
+    } else {
+        None
+    };
+
+    let res = match kv_snap::save_kv_snapshot_into(staged_file, dir, cached_tokens, last_logits_owned.as_deref(), eng, df) {
+        Ok(r) => r,
+        Err(e) => return (500, format!(r#"{{"error":{}}}"#, json_escape(&e))),
+    };
+
+    // Pin the saved snapshot so immediate kv_id suffix queries reuse it without reloading.
+    let mut pinned = false;
+    if active_session.is_none() {
+        let mut ps = pinned_snap.take().unwrap_or_default();
+        if let Some(buf) = prealloc_pin_buf.take() {
+            ps.eng_ckpt.install_prepared(buf, 0, 0);
+        }
+        if eng.try_save_checkpoint(&mut ps.eng_ckpt) {
+            if let Some(d) = df.as_ref() {
+                if !d.try_save_checkpoint(&mut ps.df_ckpt) {
+                    ps.df_ckpt.clear();
+                }
+            } else {
+                ps.df_ckpt.clear();
+            }
+            ps.tokens.clear();
+            ps.tokens.extend_from_slice(cached_tokens);
+            ps.last_logits = last_logits_owned;
+            ps.kv_id = Some(res.kv_id.clone());
+            *pinned_snap = Some(ps);
+            pinned = true;
+        }
+    }
+
+    eprintln!(
+        "[muse-metal kv/save] name={} tokens={} swa_rows={} bytes={:.2}MiB logits={} draft={} pinned={} prefill={:.1}ms save={:.1}ms kv_id={}..",
+        name,
+        res.tokens,
+        res.swa_rows,
+        res.bytes as f64 / (1024.0 * 1024.0),
+        res.has_logits,
+        res.has_draft_kv,
+        pinned,
+        prefill_ms,
+        res.save_ms,
+        &res.kv_id[..16.min(res.kv_id.len())]
+    );
+
+    (
+        200,
+        format!(
+            r#"{{"name":{},"kv_id":{},"pinned":{},"tokens":{},"swa_rows":{},"bytes":{},"has_logits":{},"has_draft_kv":{},"prefill_ms":{:.2},"save_ms":{:.2}}}"#,
+            json_escape(&name),
+            json_escape(&res.kv_id),
+            pinned,
+            res.tokens,
+            res.swa_rows,
+            res.bytes,
+            res.has_logits,
+            res.has_draft_kv,
+            prefill_ms,
+            res.save_ms,
+        ),
+    )
+}
+
+pub(crate) fn handle_kv_load(
+    body: &str,
+    kv_dir: Option<&Path>,
+    eng: &mut MuseEngine,
+    df: &mut Option<DFlash2>,
+    cached_tokens: &mut Vec<u32>,
+    cache: &mut PromptCache,
+    pinned_snap: &mut Option<PromptCache>,
+    active_session: &Option<ActiveSession>,
+) -> (u16, String) {
+    let Some(dir) = kv_dir else {
+        return (403, r#"{"error":"KV persistence disabled (start server with --kv-dir <DIR>)"}"#.to_string());
+    };
+    if active_session.is_some() {
+        return (409, r#"{"error":"cannot load KV snapshot while a session is active (call /session/close first)"}"#.to_string());
+    }
+    let Some(name) = json_get_str(body, "name") else {
+        return (400, r#"{"error":"missing snapshot 'name'"}"#.to_string());
+    };
+    if let Err(e) = kv_snap::validate_snapshot_name(&name) {
+        return (400, format!(r#"{{"error":{}}}"#, json_escape(&e)));
+    }
+
+    // Phase 1 (fallible, non-mutating): validate, stream + SHA-256 verify, AND preflight target/draft checkpoints
+    // BEFORE modifying live engine, draft, cached_tokens, cache, or pinned_snap!
+    let prep = match kv_snap::prepare_kv_snapshot(dir, &name, true, eng, df) {
+        Ok(p) => p,
+        Err(e) => return (400, format!(r#"{{"error":{}}}"#, json_escape(&e))),
+    };
+
+    // Phase 2 (infallible, zero Metal CBs, zero fallible allocations): publish verified KV + checkpoints atomically!
+    let mut ps = pinned_snap.take().unwrap_or_default();
+    ps.clear_meta();
+    let (res, tokens_for_pin) = kv_snap::commit_kv_snapshot(prep, eng, df, Some(&mut ps.eng_ckpt), Some(&mut ps.df_ckpt));
+    let n_tokens = res.tokens.len();
+    let has_logits = res.last_logits.is_some();
+    *cached_tokens = res.tokens;
+    cache.clear_meta();
+    ps.tokens = tokens_for_pin;
+    ps.last_logits = res.last_logits;
+    ps.kv_id = Some(res.kv_id.clone());
+    *pinned_snap = Some(ps);
+
+    eprintln!(
+        "[muse-metal kv/load] name={} tokens={} swa_rows={} bytes={:.2}MiB logits={} draft_in={} draft_restored={} load={:.1}ms kv_id={}..",
+        name,
+        n_tokens,
+        res.swa_rows,
+        res.bytes as f64 / (1024.0 * 1024.0),
+        has_logits,
+        res.has_draft_kv,
+        res.draft_restored,
+        res.load_ms,
+        &res.kv_id[..16.min(res.kv_id.len())]
+    );
+
+    (
+        200,
+        format!(
+            r#"{{"name":{},"kv_id":{},"tokens":{},"swa_rows":{},"bytes":{},"has_logits":{},"has_draft_kv":{},"draft_restored":{},"load_ms":{:.2}}}"#,
+            json_escape(&name),
+            json_escape(&res.kv_id),
+            n_tokens,
+            res.swa_rows,
+            res.bytes,
+            has_logits,
+            res.has_draft_kv,
+            res.draft_restored,
+            res.load_ms,
+        ),
+    )
+}
+
+pub(crate) fn handle_kv_info(
+    body: &str,
+    kv_dir: Option<&Path>,
+    eng: &mut MuseEngine,
+    df: &mut Option<DFlash2>,
+) -> (u16, String) {
+    let Some(dir) = kv_dir else {
+        return (403, r#"{"error":"KV persistence disabled (start server with --kv-dir <DIR>)"}"#.to_string());
+    };
+    let Some(name) = json_get_str(body, "name") else {
+        return (400, r#"{"error":"missing snapshot 'name'"}"#.to_string());
+    };
+    if let Err(e) = kv_snap::validate_snapshot_name(&name) {
+        return (400, format!(r#"{{"error":{}}}"#, json_escape(&e)));
+    }
+    match kv_snap::inspect_kv_snapshot(dir, &name, eng, df) {
+        Ok(info) => (
+            200,
+            format!(
+                r#"{{"name":{},"kv_id":{},"tokens":{},"swa_rows":{},"bytes":{},"compatible_model":{},"has_logits":{},"has_draft_kv":{},"compatible_draft":{}}}"#,
+                json_escape(&name),
+                json_escape(&info.kv_id),
+                info.tokens,
+                info.swa_rows,
+                info.bytes,
+                info.compatible_model,
+                info.has_logits,
+                info.has_draft_kv,
+                info.compatible_draft,
+            ),
+        ),
+        Err(e) => (400, format!(r#"{{"error":{}}}"#, json_escape(&e))),
     }
 }
 
@@ -740,10 +1292,11 @@ fn generate_single_core(
     tok: &Tokenizer,
     cached_tokens: &mut Vec<u32>,
     cache: &mut PromptCache,
+    pinned_snap: &mut Option<PromptCache>,
     think_alpha: f32,
 ) -> Result<SingleGenOut, &'static str> {
     let max_gen = max_tokens.min(eng.max_ctx.saturating_sub(prompt.len()));
-    let (start_idx, prefill_ms) = sync_prefix_kv(prompt, eng, df, cached_tokens, cache, true)?;
+    let (start_idx, prefill_ms) = sync_prefix_kv(prompt, eng, df, cached_tokens, cache, pinned_snap, true)?;
 
     let mut rng = Rng::new(seed);
     let mut gen: Vec<u32> = Vec::new();
@@ -926,26 +1479,30 @@ fn generate_single_core(
     })
 }
 
-fn handle_generate(
+pub(crate) fn handle_generate(
     body: &str,
     eng: &mut MuseEngine,
     df: &mut Option<DFlash2>,
     tok: &Tokenizer,
     cached_tokens: &mut Vec<u32>,
     cache: &mut PromptCache,
+    pinned_snap: &mut Option<PromptCache>,
     think_alpha: f32,
-) -> String {
-    let prompt = json_get_u32_array(body, "tokens").unwrap_or_default();
+) -> (u16, String) {
+    let prompt = match resolve_prompt_or_kv_id(body, "tokens", "suffix_tokens", eng, cached_tokens, pinned_snap) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
     if prompt.is_empty() {
-        return r#"{"error":"empty tokens"}"#.to_string();
+        return (400, r#"{"error":"empty tokens"}"#.to_string());
     }
     for &tid in &prompt {
         if (tid as usize) >= eng.n_vocab {
-            return format!(r#"{{"error":"token id {tid} >= vocab {}"}}"#, eng.n_vocab);
+            return (400, format!(r#"{{"error":"token id {tid} >= vocab {}"}}"#, eng.n_vocab));
         }
     }
     if prompt.len() > eng.max_ctx {
-        return format!(r#"{{"error":"prompt_len {} exceeds max_ctx {}"}}"#, prompt.len(), eng.max_ctx);
+        return (400, format!(r#"{{"error":"prompt_len {} exceeds max_ctx {}"}}"#, prompt.len(), eng.max_ctx));
     }
     let max_tokens = json_get_f64(body, "max_tokens").map(|v| v as usize).unwrap_or(eng.max_ctx - prompt.len());
     let temp = json_get_f64(body, "temperature").map(|v| v as f32).unwrap_or(0.0);
@@ -957,10 +1514,10 @@ fn handle_generate(
 
     let r = match generate_single_core(
         &prompt, max_tokens, temp, top_p, top_k, min_p, seed, &stop_tokens,
-        eng, df, tok, cached_tokens, cache, think_alpha,
+        eng, df, tok, cached_tokens, cache, pinned_snap, think_alpha,
     ) {
         Ok(r) => r,
-        Err(msg) => return format!(r#"{{"error":"{msg}"}}"#),
+        Err(msg) => return (500, format!(r#"{{"error":"{msg}"}}"#)),
     };
     let dec_tps = if r.decode_ms > 0.0 { r.tokens.len() as f64 / (r.decode_ms / 1000.0) } else { 0.0 };
     eprintln!(
@@ -986,11 +1543,19 @@ fn handle_generate(
         r.mean_acc,
         r.finish_reason,
     ));
-    out
+    (200, out)
 }
 
 fn write_resp(stream: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
-    let status = match code { 200 => "OK", 400 => "Bad Request", _ => "Not Found" };
+    let status = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        _ => "Internal Server Error",
+    };
     write!(
         stream,
         "HTTP/1.1 {code} {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1121,13 +1686,17 @@ fn json_get_u32_array(s: &str, key: &str) -> Option<Vec<u32>> {
     let rest = find_json_key(s, key)?;
     if !rest.starts_with('[') { return None; }
     let end = rest.find(']')?;
-    let inner = &rest[1..end];
+    let inner = rest[1..end].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
     let mut out = Vec::new();
     for tok in inner.split(',') {
         let t = tok.trim();
-        if !t.is_empty() {
-            out.push(t.parse::<u32>().ok()?);
+        if t.is_empty() {
+            return None;
         }
+        out.push(t.parse::<u32>().ok()?);
     }
     Some(out)
 }
@@ -1159,36 +1728,40 @@ fn json_get_u32_2d_array(s: &str, key: &str) -> Option<Vec<Vec<u32>>> {
     None
 }
 
-fn handle_swarm_generate(
+pub(crate) fn handle_swarm_generate(
     body: &str,
     eng: &mut MuseEngine,
     df: &mut Option<DFlash2>,
     tok: &Tokenizer,
     cached_tokens: &mut Vec<u32>,
     cache: &mut PromptCache,
+    pinned_snap: &mut Option<PromptCache>,
     think_alpha: f32,
-) -> String {
-    let prefix = json_get_u32_array(body, "prefix_tokens").unwrap_or_default();
+) -> (u16, String) {
+    let prefix = match resolve_prompt_or_kv_id(body, "prefix_tokens", "prefix_suffix_tokens", eng, cached_tokens, pinned_snap) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
     let suffixes = json_get_u32_2d_array(body, "worker_suffixes").unwrap_or_default();
     if prefix.is_empty() {
-        return r#"{"error":"empty prefix_tokens"}"#.to_string();
+        return (400, r#"{"error":"empty prefix_tokens"}"#.to_string());
     }
     let n_workers = suffixes.len();
     if n_workers == 0 || n_workers > engine::MAX_BATCH {
-        return format!(r#"{{"error":"worker_suffixes len {n_workers} out of 1..={}"}}"#, engine::MAX_BATCH);
+        return (400, format!(r#"{{"error":"worker_suffixes len {n_workers} out of 1..={}"}}"#, engine::MAX_BATCH));
     }
     for &tid in &prefix {
         if (tid as usize) >= eng.n_vocab {
-            return format!(r#"{{"error":"prefix token id {tid} >= vocab {}"}}"#, eng.n_vocab);
+            return (400, format!(r#"{{"error":"prefix token id {tid} >= vocab {}"}}"#, eng.n_vocab));
         }
     }
     for (wi, s) in suffixes.iter().enumerate() {
         if prefix.len() + s.len() + 1 > eng.max_ctx {
-            return format!(r#"{{"error":"worker {wi} prefix+suffix exceeds max_ctx {}"}}"#, eng.max_ctx);
+            return (400, format!(r#"{{"error":"worker {wi} prefix+suffix exceeds max_ctx {}"}}"#, eng.max_ctx));
         }
         for &tid in s {
             if (tid as usize) >= eng.n_vocab {
-                return format!(r#"{{"error":"worker {wi} token id {tid} >= vocab {}"}}"#, eng.n_vocab);
+                return (400, format!(r#"{{"error":"worker {wi} token id {tid} >= vocab {}"}}"#, eng.n_vocab));
             }
         }
     }
@@ -1215,10 +1788,10 @@ fn handle_swarm_generate(
         full_prompt.extend_from_slice(&suffixes[0]);
         let r = match generate_single_core(
             &full_prompt, worker_max_gen[0], temp, top_p, top_k, min_p, slot_seed(seed, 0), &stop_tokens,
-            eng, df, tok, cached_tokens, cache, think_alpha,
+            eng, df, tok, cached_tokens, cache, pinned_snap, think_alpha,
         ) {
             Ok(r) => r,
-            Err(msg) => return format!(r#"{{"error":"{msg}"}}"#),
+            Err(msg) => return (500, format!(r#"{{"error":"{msg}"}}"#)),
         };
         let decode_gen_toks = r.tokens.len().saturating_sub(1);
         let agg_tps = if r.decode_ms > 0.0 && decode_gen_toks > 0 {
@@ -1240,13 +1813,13 @@ fn handle_swarm_generate(
             r#"],"finish_reason":"{}"}}],"prefix_tokens":{},"cached_tokens":{},"prefill_ms":{:.2},"suffix_prefill_ms":0.00,"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2}}}"#,
             r.finish_reason, full_prompt.len(), r.cached_tokens, r.prefill_ms, r.decode_ms, r.rounds, r.tokens.len(), agg_tps
         ));
-        return out;
+        return (200, out);
     }
 
     let need_prefix_logits = suffixes.iter().enumerate().any(|(w, s)| s.is_empty() && worker_max_gen[w] > 0);
-    let (start_idx, prefill_ms) = match sync_prefix_kv(&prefix, eng, df, cached_tokens, cache, need_prefix_logits) {
+    let (start_idx, prefill_ms) = match sync_prefix_kv(&prefix, eng, df, cached_tokens, cache, pinned_snap, need_prefix_logits) {
         Ok(v) => v,
-        Err(msg) => return format!(r#"{{"error":"{msg}"}}"#),
+        Err(msg) => return (500, format!(r#"{{"error":"{msg}"}}"#)),
     };
     let prefix_logits_copy: Vec<f32> = if need_prefix_logits { eng.logits().to_vec() } else { Vec::new() };
 
@@ -1266,17 +1839,31 @@ fn handle_swarm_generate(
         .max(1);
     let mut swarm = match eng.try_init_swarm(n_workers, max_tail) {
         Some(s) => s,
-        None => return r#"{"error":"swarm kv allocation failed during init_swarm"}"#.to_string(),
+        None => return (500, r#"{"error":"swarm kv allocation failed during init_swarm"}"#.to_string()),
     };
     let mut steps = 0usize;
     let mut total_gen_toks = 0usize;
     let mut decode_gen_toks = 0usize;
 
+    // Resolve the prefix checkpoint (either Turn-Start `cache` or `pinned_snap` loaded via /kv/load!)
+    let active_prefix_ckpt: Option<(&MusePromptCheckpoint, &DraftCheckpoint)> =
+        if cache.tokens == prefix && cache.eng_ckpt.is_valid() && cache.eng_ckpt.pos == prefix.len() {
+            Some((&cache.eng_ckpt, &cache.df_ckpt))
+        } else if let Some(ps) = pinned_snap.as_ref() {
+            if ps.tokens == prefix && ps.eng_ckpt.is_valid() && ps.eng_ckpt.pos == prefix.len() {
+                Some((&ps.eng_ckpt, &ps.df_ckpt))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
     // Chunked M <= 64 Metal 4 TensorOps prefill for all non-empty per-worker suffixes
     let t_suf = Instant::now();
     let has_nonempty_suffix = (0..n_workers).any(|w| worker_max_gen[w] > 0 && !suffixes[w].is_empty());
-    if has_nonempty_suffix && (!cache.eng_ckpt.is_valid() || cache.eng_ckpt.pos != prefix.len()) {
-        return r#"{"error":"prefix checkpoint buffer unavailable for suffix prefill"}"#.to_string();
+    if has_nonempty_suffix && active_prefix_ckpt.is_none() {
+        return (500, r#"{"error":"prefix checkpoint buffer unavailable for suffix prefill"}"#.to_string());
     }
     let mut any_suffix = false;
     let mut first_logits: Vec<Option<Vec<f32>>> = vec![None; n_workers];
@@ -1284,26 +1871,28 @@ fn handle_swarm_generate(
         if worker_max_gen[w] == 0 || suffixes[w].is_empty() {
             continue;
         }
+        let base_eng_ckpt = active_prefix_ckpt.unwrap().0;
         any_suffix = true;
-        match eng.prefill_swarm_suffix(&mut swarm, w, &suffixes[w], &cache.eng_ckpt) {
+        match eng.prefill_swarm_suffix(&mut swarm, w, &suffixes[w], base_eng_ckpt) {
             Some(l) => first_logits[w] = Some(l),
             None => {
                 if eng.pos != prefix.len() {
                     if eng.can_rewind(prefix.len()) {
                         eng.rewind(prefix.len());
                     } else {
-                        eng.restore_checkpoint(&cache.eng_ckpt);
+                        eng.restore_checkpoint(base_eng_ckpt);
                     }
                 }
-                return format!(r#"{{"error":"swarm kv allocation failed during suffix prefill for worker {w}"}}"#);
+                return (500, format!(r#"{{"error":"swarm kv allocation failed during suffix prefill for worker {w}"}}"#));
             }
         }
     }
     if any_suffix && eng.pos != prefix.len() {
+        let base_eng_ckpt = active_prefix_ckpt.unwrap().0;
         if eng.can_rewind(prefix.len()) {
             eng.rewind(prefix.len());
         } else {
-            eng.restore_checkpoint(&cache.eng_ckpt);
+            eng.restore_checkpoint(base_eng_ckpt);
         }
     }
     let suffix_prefill_ms = t_suf.elapsed().as_secs_f64() * 1000.0;
@@ -1344,15 +1933,13 @@ fn handle_swarm_generate(
         while !active_slots.is_empty() {
             if active_slots.len() == 1 && !gear_shift_disabled {
                 if let Some(d) = df.as_mut() {
-                    let ckpt_ok = cache.tokens == prefix
-                        && cache.eng_ckpt.is_valid()
-                        && cache.eng_ckpt.pos == prefix.len()
-                        && cache.df_ckpt.is_valid()
-                        && cache.df_ckpt.injected_pos == prefix.len();
-                    if ckpt_ok {
+                    let ckpt_pair = active_prefix_ckpt.filter(|(_, df_c)| {
+                        df_c.is_valid() && df_c.injected_pos == prefix.len()
+                    });
+                    if let Some((base_eng_ckpt, base_df_ckpt)) = ckpt_pair {
                         let w = active_slots[0] as usize;
                         let gs = run_b1_dflash_tail(
-                            eng, d, &mut swarm, w, &cache.eng_ckpt, &cache.df_ckpt,
+                            eng, d, &mut swarm, w, base_eng_ckpt, base_df_ckpt,
                             &mut pending_next[w], &mut gens[w], None, worker_max_gen[w],
                             false, temp, top_k, top_p, min_p, &stop_tokens, &mut rngs[w],
                         );
@@ -1446,7 +2033,7 @@ fn handle_swarm_generate(
         prefix.len(), start_idx, total_prefill_ms, suffix_prefill_ms, decode_ms, steps, total_gen_toks, agg_tps,
         b1_tail_tokens, gear_shift_ms, tree_rounds, mean_acc, export_ms, fallback_count, lenient_hits
     ));
-    out
+    (200, out)
 }
 
 fn json_get_u64_exact(s: &str, key: &str) -> Option<u64> {
@@ -1478,43 +2065,47 @@ fn slot_seed(base_seed: u64, slot: usize) -> u64 {
     z ^ (z >> 31)
 }
 
-fn handle_session_open(
+pub(crate) fn handle_session_open(
     body: &str,
     eng: &mut MuseEngine,
     df: &mut Option<DFlash2>,
     cached_tokens: &mut Vec<u32>,
     cache: &mut PromptCache,
+    pinned_snap: &mut Option<PromptCache>,
     active_session: &mut Option<ActiveSession>,
     next_session_id: &mut u64,
-) -> String {
-    let prefix = json_get_u32_array(body, "prefix_tokens").unwrap_or_default();
+) -> (u16, String) {
+    let prefix = match resolve_prompt_or_kv_id(body, "prefix_tokens", "prefix_suffix_tokens", eng, cached_tokens, pinned_snap) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
     if prefix.is_empty() || prefix.len() >= eng.max_ctx {
-        return format!(r#"{{"error":"prefix_tokens empty or >= max_ctx ({})"}}"#, eng.max_ctx);
+        return (400, format!(r#"{{"error":"prefix_tokens empty or >= max_ctx ({})"}}"#, eng.max_ctx));
     }
     if let Some(&bad) = prefix.iter().find(|&&t| (t as usize) >= eng.n_vocab) {
-        return format!(r#"{{"error":"prefix token id {bad} out of vocab"}}"#);
+        return (400, format!(r#"{{"error":"prefix token id {bad} out of vocab"}}"#));
     }
     let max_workers = match find_json_key(body, "max_workers") {
         Some(_) => match json_get_u64_exact(body, "max_workers") {
             Some(v) => v as usize,
-            None => return r#"{"error":"invalid max_workers (must be non-negative integer)"}"#.to_string(),
+            None => return (400, r#"{"error":"invalid max_workers (must be non-negative integer)"}"#.to_string()),
         },
         None => 16,
     };
     if max_workers < 1 || max_workers > crate::engine::MAX_BATCH {
-        return format!(r#"{{"error":"max_workers {max_workers} out of 1..={}"}}"#, crate::engine::MAX_BATCH);
+        return (400, format!(r#"{{"error":"max_workers {max_workers} out of 1..={}"}}"#, crate::engine::MAX_BATCH));
     }
     // Keep any existing ActiveSession intact until the new session's prefix, checkpoint, and swarm
     // all allocate cleanly (callers reclaiming a large prior session should invoke /session/close first).
-    let (start_idx, prefill_ms) = match sync_prefix_kv(&prefix, eng, df, cached_tokens, cache, true) {
+    let (start_idx, prefill_ms) = match sync_prefix_kv(&prefix, eng, df, cached_tokens, cache, pinned_snap, true) {
         Ok(v) => v,
-        Err(msg) => return format!(r#"{{"error":"{msg}"}}"#),
+        Err(msg) => return (500, format!(r#"{{"error":"{msg}"}}"#)),
     };
     let _ = eng.try_shrink_kv_to(prefix.len());
     let prefix_logits = eng.logits().to_vec();
     let mut base_ckpt = MusePromptCheckpoint::default();
     if !eng.try_save_checkpoint(&mut base_ckpt) {
-        return r#"{"error":"session checkpoint buffer allocation failed"}"#.to_string();
+        return (500, r#"{"error":"session checkpoint buffer allocation failed"}"#.to_string());
     }
     let mut df_base_ckpt = DraftCheckpoint::default();
     if let Some(d) = df.as_ref() {
@@ -1523,7 +2114,7 @@ fn handle_session_open(
 
     let max_tail = eng.max_ctx.saturating_sub(prefix.len());
     let Some(swarm) = eng.try_init_swarm(max_workers, max_tail) else {
-        return r#"{"error":"session kv allocation failed"}"#.to_string();
+        return (500, r#"{"error":"session kv allocation failed"}"#.to_string());
     };
     let sid = *next_session_id;
     *next_session_id += 1;
@@ -1551,9 +2142,12 @@ fn handle_session_open(
         swarm,
         slots,
     });
-    format!(
-        r#"{{"session_id":{},"prefix_tokens":{},"cached_tokens":{},"prefill_ms":{:.2},"max_workers":{},"max_ctx":{}}}"#,
-        sid, prefix.len(), start_idx, prefill_ms, max_workers, eng.max_ctx
+    (
+        200,
+        format!(
+            r#"{{"session_id":{},"prefix_tokens":{},"cached_tokens":{},"prefill_ms":{:.2},"max_workers":{},"max_ctx":{}}}"#,
+            sid, prefix.len(), start_idx, prefill_ms, max_workers, eng.max_ctx
+        ),
     )
 }
 
@@ -1580,7 +2174,7 @@ fn handle_session_drop_slot(body: &str, active_session: &mut Option<ActiveSessio
     format!(r#"{{"session_id":{},"dropped_slot":{}}}"#, sess.session_id, slot)
 }
 
-fn handle_session_close(body: &str, active_session: &mut Option<ActiveSession>) -> String {
+pub(crate) fn handle_session_close(body: &str, active_session: &mut Option<ActiveSession>) -> String {
     let Some(req_sid) = json_get_u64_exact(body, "session_id") else {
         return r#"{"error":"missing or invalid session_id"}"#.to_string();
     };
@@ -1599,12 +2193,13 @@ fn handle_session_close(body: &str, active_session: &mut Option<ActiveSession>) 
 /// before mutating any slot, appends only the delta via `append_swarm_tokens` (or cleanly resets a slot
 /// if chat-template history diverged), and runs ONE synchronized All-52-Layer Split-K decode turn across
 /// all ready slots, retaining private KV across turns!
-fn handle_session_step(
+pub(crate) fn handle_session_step(
     body: &str,
     eng: &mut MuseEngine,
     df: &mut Option<DFlash2>,
     cached_tokens: &mut Vec<u32>,
     cache: &mut PromptCache,
+    pinned_snap: &mut Option<PromptCache>,
     active_session: &mut Option<ActiveSession>,
 ) -> String {
     let Some(sess) = active_session.as_mut() else {
@@ -1644,7 +2239,7 @@ fn handle_session_step(
     let mut prefix_resync_ms = 0.0f64;
     let df_pos_desynced = df.as_ref().map_or(false, |d| d.injected_pos != sess.prefix.len());
     if *cached_tokens != sess.prefix || eng.pos != sess.prefix.len() || df_pos_desynced {
-        let (_, ms) = match sync_prefix_kv(&sess.prefix, eng, df, cached_tokens, cache, true) {
+        let (_, ms) = match sync_prefix_kv(&sess.prefix, eng, df, cached_tokens, cache, pinned_snap, true) {
             Ok(v) => v,
             Err(msg) => return format!(r#"{{"error":"{msg}"}}"#),
         };

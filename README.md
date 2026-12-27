@@ -26,7 +26,8 @@
 | **`muse-metal` v2b** *(`to=self` `--think-alpha 0.05`)* | **`3/3`** | `4,403/4,403` | `57m 04s` | `61.1 t/s` | `1.78×` wall · `1.71×` dec |
 | **`muse-metal` v4** *(`Tree N=16` + `8.16 KiB` Union GQA-FA + `0.0h` V-Skip + DFlash-2 v2)* | `2/3` *(**10/13** C1–C4!)* | `4,401/4,403` (`99.95%`) | **`53m 00s`** | **`69.3 t/s`** *(73.0 t/s all-13)* | **`1.92×` wall · `1.94×` dec** |
 | **`muse-metal` v5** *(`0.28 ms` Turn-Start Checkpoint + `MTLResidencySet` + shared queue + `min_valid_pos`)* | *C5: `6/8` LB2, `2/3` TB2.1, `2/14` ARC-3 (`6/6` selftest)* | — | *`0` cold flushes across `248` C5 reqs up to `142.8K` ctx* | *`71–85 t/s` live (`162.6` peak LB2; `0.28 ms` ckpt @ `73.1K`)* | — |
-| **`muse-metal` v6.4** *(current `main`: Dynamic `0.20 GiB` KV + All-52-Layer Private-Tail Split-K + Resumable `/session/*`)* | **`3/3`** *(C1 direct RPC)* | `4,403/4,403` (`100.0%`) | `61m 24s` *(obsidian `-5m` vs v4)* | `62.5 t/s` *(`177.7` pk · `0` flushes across `245` turns up to `224K`)* | `1.66×` wall · `1.75×` dec |
+| **`muse-metal` v6.4** *(Dynamic `0.20 GiB` KV + All-52-Layer Private-Tail Split-K + Resumable `/session/*`)* | **`3/3`** *(C1 direct RPC)* | `4,403/4,403` (`100.0%`) | `61m 24s` *(obsidian `-5m` vs v4)* | `62.5 t/s` *(`177.7` pk · `0` flushes across `245` turns up to `224K`)* | `1.66×` wall · `1.75×` dec |
+| **`muse-metal` v6.5** *(current `main`: **Portable `.mnkv` KV Snapshots** + **Dynamic `B=1` DFlash-2 Gear-Shift**, `13/13` selftest)* | *`156.2K` repo reload: `805 ms` vs `5m 34s` (**`414×`**)* | *Bit-exact (`to_bits`)* | *`B=1` tail: `2.25×` cold (`mean_acc 10.49–11.17` live, `lenient=0`)* | *`2.38–2.59 GiB/s` verified SHA-256 KV load* | — |
 
 > **Holdout generalization (zero orchestration, post-cohort audited `0` engine smells):**
 > - **DeepSWE C1–C4 (`muse-metal` v4, 13 repos):** **`10/13` (`76.9%`) Official Docker Binary Pass@1** (**`8,386/8,393` = `99.92%` tests: `614/621` F2P + `7,772/7,772` P2P = `0` regressions**), including a **`3/3` sweep on C3** (`bandit` `77.6 t/s`, `happy-dom` `75.0 t/s`, `httpx` `68.6 t/s`) and **`3/4` on C4** (`ipython` `74.5 t/s`, `etree` `74.7 t/s`, `mnamer` `79.2 t/s`, `superjson` `78/80`).
@@ -48,7 +49,9 @@
 | **7** | **Native `1M` Lazy KV + Scoped `to=self` `--think-alpha 0.05` Fallback** | Zero `--ctx` caps; `100%` strict exact verification outside `to=self` (all code/diffs/tool-JSON/answers), exact `K`-elem sampler with deterministic tie-break |
 | **8** | **`0.28 ms` GPU-Blitted Turn-Start Checkpoint + `MTLResidencySet` + Shared Queue (`v5`)** | Snapshots all 39 SWA-2048 slabs (`99.94 MiB`) + DFlash-2 KV (`50 MiB`) in `0.28 ms` (`13` linear Global NoPE layers need no copy), fixing `10` mid-task cold flushes (`27m 12s` wasted in `v4` C1–C4); verified bit-exact (`68.3 ms` vs `1,016.9 ms` cold ref) + `5 ms` residency keep-alive |
 | **9** | **Hydragen Shared-Prefix + All-52-Layer Private-Tail Split-K (`B = 1 ↔ 64`, `v6`–`v6.4`)** | Zero-copy shared-prefix branching (`[0..P)` read-only in `KV`) + **`k_sdpa_swarm_tail_splitk` + SWA `+64` mirror** across ALL 52 layers for divergent private tails: **`549.4 t/s` @ `B=64`** short, **`459.1 t/s` @ `B=64 / 64K`** shared (`4.88×`), and synthetic `--swarm-private-bench` kernel speedups vs v6.1 serial: **`17.9×` @ `1×140K` (`47.4 ms`)**, **`6.1×` @ `10×100K` (`110.0 t/s`)**, **`3.5×` @ `10×40K` (`123.8 t/s`)**! |
-| **10** | **Dynamic `0.20 GiB` KV + Resumable Multi-Slot Sessions (`v6.4`)** | Starts `self.kv_buf` at `8K` (`0.20 GiB` vs static `13.10 GiB`, freeing **`+12.9 GiB`** working set on 64 GiB Studio, auto-growing to native `1M` and auto-shrinking on reset) + Metal working-set guard + `8K` linear swarm growth + `POST /session/{open,step,drop_slot,close}` (`append_swarm_tokens` with `0` resets across `12` live multi-turn rounds, `11/11` `--selftest` PASS) |
+| **10** | **Dynamic `0.20 GiB` KV + Resumable Multi-Slot Sessions (`v6.4`)** | Starts `self.kv_buf` at `8K` (`0.20 GiB` vs static `13.10 GiB`, freeing **`+12.9 GiB`** working set on 64 GiB Studio, auto-growing to native `1M` and auto-shrinking on reset) + Metal working-set guard + `8K` linear swarm growth + `POST /session/{open,step,drop_slot,close}` (`append_swarm_tokens` with `0` resets across `12` live multi-turn rounds) |
+| **11** | **Dynamic `B = 1` DFlash-2 Gear-Shift (`v6.5`)** | Automatically shifts swarm/session stragglers from bare `B=1` (`~20–22 t/s`) to strict **DFlash-2 Tree `N=16`** (`lenient=0`) the instant active slots drop to `1`, then exports committed private KV back cleanly (`17.8–28.7 ms` stage-in, `1.7–1.8 ms` export): **`50.0` vs `22.2 t/s` (`2.25×`)** on cold 128-tok tail (`Selftest #12`, `mean_acc = 4.41`) and **`mean_acc = 10.49–11.17/16`** (`fb=0`, `lenient=0`) on live `B=16` workloads! |
+| **12** | **Portable Bit-Exact KV Snapshots (`.mnkv` v1 + `kv_id`, `v6.5`)** | Persists Muse's **13 Global NoPE layers (`13.0 KiB/tok`) + fixed `≤ 97.5 MiB` SWA-2048 window + final FP32 logits + optional warm DFlash-2 KV** with hardware `CC_SHA256` streaming integrity & Merkle GGUF identity (`POST /kv/{save,load,info}`, transactional OOM/corruption rollback, opt-in `--kv-dir`). Reloads a real **`156,191`-token** codebase (`2.08 GiB`) in **`804.9 ms`** vs **`5m 33.5s` (`414.4×`)** and exposes **`kv_id`** composability (`suffix_tokens` on `/generate`; `prefix_suffix_tokens` + `worker_suffixes` on `/swarm_generate` and `prefix_suffix_tokens` on `/session/open`; `13/13` `--selftest` PASS)! |
 
 ---
 
@@ -64,20 +67,74 @@ cargo build --release
   -md /path/to/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
   --selftest
 
-# 3. Serve native RPC backend (full 1M lazy KV, Tree N=16 + DFlash-2 + /swarm_generate)
+# 3. Serve native RPC backend (full 1M lazy KV, Tree N=16 + DFlash-2 + /swarm_generate + /session/* + /kv/*)
 ./target/release/muse-metal \
   -m /path/to/Muse-Glimmer-1.5-30B-Q8_HYBRID.gguf \
   -md /path/to/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
-  --think-alpha 0.05 --serve --port 10031
+  --think-alpha 0.05 --kv-dir /path/to/snapshots --serve --port 10031
 
-# 4. Run 64-worker shared-prefix + private-tail Split-K scaling benchmarks
+# 4. Run 64-worker swarm & Portable KV snapshot benchmarks
+./target/release/muse-metal -m /path/to/Muse-Glimmer-1.5-30B-Q8_HYBRID.gguf --swarm-demo
+./target/release/muse-metal -m /path/to/Muse-Glimmer-1.5-30B-Q8_HYBRID.gguf --swarm-private-bench
 ./target/release/muse-metal \
   -m /path/to/Muse-Glimmer-1.5-30B-Q8_HYBRID.gguf \
-  --swarm-demo
-./target/release/muse-metal \
-  -m /path/to/Muse-Glimmer-1.5-30B-Q8_HYBRID.gguf \
-  --swarm-private-bench
+  -md /path/to/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --kv-bench
 ```
+
+### Portable Bit-Exact KV Snapshots (`.mnkv` v1 · `--kv-dir` · `kv_id`)
+
+Because 39 of Muse-30B's 52 layers are bounded **SWA-2048** (`≤ 97.5 MiB` fixed cap regardless of context length) and only **13 layers are Global NoPE** (`13.0 KiB/tok`), contexts up to Muse's native `1M` capacity serialize compactly and reload with streaming SHA-256 verification and warm DFlash-2 state (**bit-exact `to_bits()` parity verified across 17 boundaries `1..9,000` in `Selftest #13` and `4K`/`16K` in `--kv-bench`**):
+
+| Workload | Context | `.mnkv` Size | Real Cold Prefill | Save | Reload (SHA-256 verified) | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| **`--kv-bench` (real prefill + warm DFlash-2)** | `4,096` tok | `200.3 MiB` | `6,727.0 ms` | `99.8 ms` | **`93.1 ms`** (`94 µs` 1st-tok sample) | **`72.2×`** |
+| **`--kv-bench` (real prefill + warm DFlash-2)** | `16,384` tok | `356.3 MiB` | `27,533.4 ms` | `166.6 ms` | **`141.7 ms`** (`95 µs` 1st-tok sample) | **`194.3×`** |
+| **`muse-metal` own source (`10` files, `513 KiB`)** | **`156,191` tok** | **`2.08 GiB`** | **`333,529.8 ms` (`5m 33.5s`)** | `2,181.2 ms`* | **`804.9 ms` (`2.59 GiB/s`)** | **`414.4×`** |
+| **`--kv-bench` synthetic tiled I/O (throughput only)** | `100,000` tok | `1.34 GiB` | *(synthetic tiled KV)* | `542.7 ms` (`2.46 GiB/s`) | **`560.4 ms` (`2.38 GiB/s`)** | — |
+
+*\*First save includes the one-time lazy parallel Merkle SHA-256 of the `20.94 GiB` target + `2.76 GiB` draft GGUF files (`1.27 s` total, cached for all subsequent calls).*
+
+After reloading the **`156,191`-token** `muse-metal` snapshot over HTTP (`804.9 ms`), follow-up requests referencing its `kv_id` skip both prefix transmission and prefix prefill:
+- **`B = 1` Q&A (`POST /generate` with `kv_id` + 38-tok suffix):** `cached_tokens = 156,191`, suffix prefill `181.6 ms`, warm DFlash-2 decode **`39.6 t/s`** (`mean_acc = 4.29`).
+- **`B = 4` Parallel Review (`POST /swarm_generate` with `kv_id` + 4 worker suffixes):** `cached_tokens = 156,191`, **`52.8 agg t/s`** across 4 parallel workers at `156K` ctx.
+
+### Build Your Own Workflow (Composing Parallelism + Instant KV)
+
+`muse-metal` intentionally keeps workflow orchestration **out of the engine** — it gives you two orthogonal primitives (**Elastic Parallel Execution `B = 1 ↔ 64`** and **Instant Bit-Exact `.mnkv` Snapshots**) so you can wire your own pipelines in any language (illustrative shell sequence using the full `kv_id` returned by `/kv/save` or `/kv/load`):
+
+```sh
+# 1. Pre-cook a codebase, doc bundle, or memory bank ONCE -> repo-main.mnkv
+KV_ID=$(curl -s http://127.0.0.1:10031/kv/save \
+  -d '{"name":"repo-main","tokens":[200000,101,102]}' | jq -r .kv_id)
+
+# 2. Reload anytime after restarts or context switches (zero prefix prefill)
+KV_ID=$(curl -s http://127.0.0.1:10031/kv/load \
+  -d '{"name":"repo-main"}' | jq -r .kv_id)
+
+# 3a. Single-agent interactive Q&A / coding (DFlash-2 Tree N=16; /generate takes suffix_tokens)
+curl -s http://127.0.0.1:10031/generate -d "{
+  \"kv_id\": \"$KV_ID\", \"suffix_tokens\": [500,501], \"temperature\": 0.6, \"seed\": 42
+}"
+
+# 3b. Parallel multi-angle review / fan-out (B=2..64 sharing loaded KV, auto B=1 gear-shift!)
+#     /swarm_generate accepts kv_id + optional prefix_suffix_tokens + worker_suffixes
+curl -s http://127.0.0.1:10031/swarm_generate -d "{
+  \"kv_id\": \"$KV_ID\", \"worker_suffixes\": [[500],[501],[502],[503]], \"temperature\": 0.6, \"seed\": 42
+}"
+
+# 3c. Resumable multi-slot tool-calling worktrees (/session/open accepts kv_id + optional prefix_suffix_tokens)
+#     POST /session/open       {"kv_id":"<KV_ID>", "max_workers": 16}
+#     POST /session/step       {"session_id": 1, "slots":[0,1], "tails":[[500],[501]], "temperature": 0.6}
+#     POST /session/drop_slot  {"session_id": 1, "slot": 0}
+#     POST /session/close      {"session_id": 1}
+#     POST /kv/info            {"name":"repo-main"}   # inspect compatibility without allocating GPU KV
+```
+
+**Example workflow patterns people build on these two primitives:**
+- **Pre-cooked Repo Brain:** Bake `repo.mnkv` on commit/CI; reload `156,191` tokens in `804.9 ms` (`414.4×` faster than `5m 33.5s` cold prefill) and immediately fire `B=1` Q&A (`181.6 ms` suffix prefill, `39.6 t/s`) or `B=4..64` parallel PR review over the entire repository.
+- **Zero-Prefill Context Switching (Multi-Agent / Multi-Stage):** Agent A saves its active context (`/kv/save {"name":"agent-a"}`), runs an independent `B=16` parallel verification or audit swarm (e.g., black-box spec-checking), and reloads `agent-a` in sub-second time (`804.9 ms` measured at `156K` ctx) instead of repeating minutes of cold prefill.
+- **Multi-Branch Speculative Exploration:** Load a shared snapshot → `/session/open` with `B` parallel candidate branches → step/prune branches independently → automatic `B=1` DFlash-2 gear-shift accelerates the final straggler branch.
 
 ### Elastic Swarm Mode & Resumable Multi-Slot Sessions (`B = 1 ↔ 64`, `/swarm_generate` & `/session/*`)
 
@@ -94,22 +151,7 @@ Because Muse-30B is dense (`20.94 GiB` streamed per step), decoding `B = 16..64`
 | **Long private tails (`prefix=400`, synthetic)** | **`10 × 40K` priv** | `281.3 ms` (`35.5 t/s`) | **`80.8 ms` (`123.8 agg t/s`)** | **`3.5×` vs v6.1 Serial** *(within 7% of shared)* | — *(see Selftest #9/#11)* |
 | **Shared `40K` + private tails (synthetic)** | **`16 / 32 × 40Ksh+256`** | — | **`79.4 / 111.5 ms` (`201.6 / 286.9 agg t/s`)** | — | — *(see Selftest #9/#11)* |
 
-*(Private-tail rows above are synthetic bandwidth/latency microbenches via `--swarm-private-bench` with zero-filled private slabs comparing `v6.1` serial `k_sdpa_swarm` vs `v6.4` `k_sdpa_swarm_tail_splitk`; real-token numerical parity is verified **`11/11` in `--selftest`**: SWA wrap, Hydragen elastic compaction, heterogeneous suffix prefill + masked SWA pair, **Selftest #9** Private-Tail Split-K + multi-tail growth [`pos=50, lens=[0,300,1025,2200]`: `ser_diff=0.004324`, `full_diff=0.006242`], **Selftest #10** resumable multi-turn `append_swarm_tokens` + pause/rejoin + slot recycling [`max_diff=0.010852`], and **Selftest #11** dynamic `8K→16K→8K` KV growth/shrink + populated unaligned `16383→16384→24576` swarm resize [`grow=0.000000`, `shrink=0.000000`, `sw=0.003857`].)*
-
-```sh
-# 1. One-shot shared-prefix swarm (auto-routes B=1 to DFlash-2 Tree N=16):
-curl -s http://127.0.0.1:10031/swarm_generate -d '{
-  "prefix_tokens": [200000, ...],
-  "worker_suffixes": [[...], [...]],
-  "temperature": 0.2, "seed": 42, "stop_tokens": [200001, 200008]
-}'
-
-# 2. Resumable multi-turn multi-slot sessions (incremental M<=64 KV append, pause/rejoin, slot recycling):
-#    POST /session/open       {"prefix_tokens":[...], "max_workers": 16}
-#    POST /session/step       {"session_id": 1, "slots":[0,1], "tails":[[...],[...]], "temperature": 0.6}
-#    POST /session/drop_slot  {"session_id": 1, "slot": 0}
-#    POST /session/close      {"session_id": 1}
-```
+*(Private-tail rows above are synthetic bandwidth/latency microbenches via `--swarm-private-bench` with zero-filled private slabs comparing `v6.1` serial `k_sdpa_swarm` vs `v6.4` `k_sdpa_swarm_tail_splitk`; real-token numerical parity is verified **`13/13` in `--selftest --draft`**: SWA wrap, Hydragen elastic compaction, heterogeneous suffix prefill + masked SWA pair, **Selftest #9** Private-Tail Split-K + multi-tail growth [`ser_diff=0.004324`, `full_diff=0.006242`], **Selftest #10** resumable multi-turn `append_swarm_tokens` + pause/rejoin + slot recycling [`max_diff=0.010852`], **Selftest #11** dynamic `8K→16K→8K` KV growth/shrink + populated unaligned swarm resize [`grow=0.000000`, `shrink=0.000000`, `sw=0.003857`], **Selftest #12** Dynamic `B=1` DFlash-2 Gear-Shift [`swa_wrap=0.01596`, `ckpt=0.000000/0.000000`, `greedy=129/129`, `50.0 vs 22.2 t/s = 2.25×`, `lenient=0`], and **Selftest #13** Portable Bit-Exact `.mnkv` KV Snapshots [`to_bits()` parity across 17 boundaries `1..9000`, warm draft tree parity, `N-513/N-514` SWA floor, `kv_id` HTTP matrix, and full transactional OOM/corruption rollback].)*
 
 ### Engine File Map (`src/`)
 
@@ -118,7 +160,8 @@ src/engine.rs       52-layer Muse engine (39 SWA-2048 + 13 Global NoPE), dynamic
 src/muse.metal      Metal 4 FP16xFP16 matmul2d, 8.16 KiB union GQA-FA + 0.0h V-skip, Hydragen + All-52-Layer Private-Tail Split-K SDPA
 src/dflash2.rs      5-layer DFlash-2 dynamic Tree N=16 drafter + SWA-tail skip_prefill
 src/dflash2.metal   Native FP16xFP16 matmul2d + GQA-8 Split-K SDPA kernels for DFlash-2
-src/server.rs       HTTP RPC server (/tokenize, /detokenize, /generate, /swarm_generate, /session/{open,step,drop_slot,close})
+src/kv_snap.rs      Portable bit-exact .mnkv v1 KV snapshots (Global NoPE + SWA-2048 + logits + warm DFlash-2, streaming CC_SHA256)
+src/server.rs       HTTP RPC server (/tokenize, /detokenize, /generate, /swarm_generate, /session/*, /kv/{save,load,info}, kv_id)
 src/gguf.rs         Zero-copy mmap GGUF v3 parser (Q8_0, Q5_0, Q4_K, F16/F32)
 src/metal.rs        Minimal Metal 4 objc2 wrapper (concurrent encoder, barriers, zero-copy & working-set guarded buffers)
 src/tokenizer.rs    Native BPE tokenizer + unicode_tables.rs

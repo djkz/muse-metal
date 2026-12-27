@@ -222,6 +222,7 @@ const A_TOTAL: usize = (A_QH + ((MAX_BATCH * Q_DIM) / 2) as u32) as usize;
 pub struct MusePromptCheckpoint {
     pub pos: usize,
     pub max_written_pos: usize,
+    pub swa_valid_from: usize,
     swa_kv: Option<Buf>,
 }
 
@@ -229,14 +230,28 @@ impl MusePromptCheckpoint {
     pub fn is_valid(&self) -> bool {
         self.swa_kv.is_some() && self.pos > 0
     }
+    pub fn has_buf(&self) -> bool {
+        self.swa_kv.is_some()
+    }
     pub fn clear(&mut self) {
         self.pos = 0;
         self.max_written_pos = 0;
+        self.swa_valid_from = 0;
+    }
+    pub(crate) fn install_prepared(&mut self, buf: Buf, pos: usize, swa_valid_from: usize) {
+        self.swa_kv = Some(buf);
+        self.pos = pos;
+        self.max_written_pos = pos;
+        self.swa_valid_from = swa_valid_from;
+    }
+    pub(crate) fn take_buf(&mut self) -> Option<Buf> {
+        self.clear();
+        self.swa_kv.take()
     }
     pub fn can_rewind(&self, new_pos: usize) -> bool {
         if self.swa_kv.is_none() || new_pos == 0 || new_pos > self.pos { return false; }
         let oldest_req = new_pos.saturating_sub(SWA - 1);
-        let oldest_kept = self.max_written_pos.saturating_sub(SWA_CAP);
+        let oldest_kept = self.max_written_pos.saturating_sub(SWA_CAP).max(self.swa_valid_from);
         oldest_req >= oldest_kept
     }
 }
@@ -293,10 +308,13 @@ pub struct MuseEngine {
     pub kv_bytes: usize,
     pub pos: usize,
     pub max_written_pos: usize,
+    pub swa_valid_from: usize,
     valid_logits: usize,
     valid_taps: usize,
     pub(crate) fail_kv_grow: bool,
     pub(crate) fail_swarm_grow: bool,
+    pub(crate) fail_ckpt_alloc: bool,
+    pub(crate) model_sha256: Option<[u8; 32]>,
     rms_eps: f32,
     post_norm_eps: f32,
     rope_theta: f32,
@@ -454,8 +472,8 @@ impl MuseEngine {
             p_swiglu, p_copy_tap, p_lm_head, p_lm_q8, p_lm_q4k, p_lm_bf16, p_softcap, p_cast_f16, p_compact_kv,
             p_qk_rope_swarm, p_sdpa_swarm, p_sdpa_swarm_tail_splitk, p_sdpa_swarm_reduce,
             layers, emb, out_w, out_norm_off, n_vocab, max_ctx, global_kv_cap, kv_bytes, pos: 0,
-            max_written_pos: 0, valid_logits: 0, valid_taps: 0,
-            fail_kv_grow: false, fail_swarm_grow: false,
+            max_written_pos: 0, swa_valid_from: 0, valid_logits: 0, valid_taps: 0,
+            fail_kv_grow: false, fail_swarm_grow: false, fail_ckpt_alloc: false, model_sha256: None,
             rms_eps, post_norm_eps, rope_theta, logit_scale, softcap,
         })
     }
@@ -473,7 +491,7 @@ impl MuseEngine {
         target.min(max_ctx)
     }
 
-    fn kv_layout_for(&self, global_cap: usize) -> (Vec<(u64, u32, u32)>, usize) {
+    pub(crate) fn kv_layout_for(&self, global_cap: usize) -> (Vec<(u64, u32, u32)>, usize) {
         let mut meta = Vec::with_capacity(self.layers.len());
         let mut off_halves: u64 = 0;
         for l in &self.layers {
@@ -563,28 +581,77 @@ impl MuseEngine {
         self.try_resize_kv(new_cap)
     }
 
+    /// Transactional cold-reset preflight: allocates a replacement KV buffer sized for `needed_tokens`
+    /// BEFORE discarding existing KV state! If allocation fails, existing live engine state is untouched.
+    pub fn try_prepare_fresh_kv(&mut self, needed_tokens: usize) -> bool {
+        if needed_tokens > self.max_ctx {
+            return false;
+        }
+        let target_cap = Self::next_global_kv_cap(needed_tokens, self.max_ctx);
+        if target_cap > self.global_kv_cap {
+            if self.fail_kv_grow {
+                return false;
+            }
+            let (new_meta, new_bytes) = self.kv_layout_for(target_cap);
+            let Some(new_buf) = self.gpu.try_buffer_replacing(new_bytes, self.kv_bytes) else {
+                return false;
+            };
+            for (il, l) in self.layers.iter_mut().enumerate() {
+                let (off, cap, stride) = new_meta[il];
+                l.kv_off_halves = off;
+                l.kv_cap = cap;
+                l.kv_stride = stride;
+            }
+            self.kv_buf = new_buf;
+            self.global_kv_cap = target_cap;
+            self.kv_bytes = new_bytes;
+            self.reset();
+            true
+        } else {
+            // Existing buffer already holds `needed_tokens`: reset cleanly, then best-effort shrink headroom.
+            self.reset();
+            let _ = self.try_shrink_kv_to(needed_tokens);
+            true
+        }
+    }
+
+    pub fn swa_ckpt_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|l| l.is_swa)
+            .map(|l| 2 * (l.kv_stride as usize) * KV_DIM * 2)
+            .sum()
+    }
+
     pub fn reset(&mut self) {
         self.pos = 0;
         self.max_written_pos = 0;
+        self.swa_valid_from = 0;
         self.valid_logits = 0;
         self.valid_taps = 0;
+    }
+
+    #[inline]
+    pub fn swa_oldest_kept(&self) -> usize {
+        self.max_written_pos.saturating_sub(SWA_CAP).max(self.swa_valid_from)
     }
 
     pub fn can_rewind(&self, new_pos: usize) -> bool {
         if new_pos > self.pos { return false; }
         let oldest_req = new_pos.saturating_sub(SWA - 1);
-        let oldest_kept = self.max_written_pos.saturating_sub(SWA_CAP);
+        let oldest_kept = self.swa_oldest_kept();
         oldest_req >= oldest_kept
     }
 
     pub fn rewind(&mut self, new_pos: usize) {
         assert!(new_pos <= self.pos, "rewind target {new_pos} > pos {}", self.pos);
         let oldest_req = new_pos.saturating_sub(SWA - 1);
-        let oldest_kept = self.max_written_pos.saturating_sub(SWA_CAP);
+        let oldest_kept = self.swa_oldest_kept();
         assert!(
             oldest_req >= oldest_kept,
-            "unsafe SWA rewind to {new_pos}: oldest required {oldest_req} < oldest kept {oldest_kept} (max_written={})",
-            self.max_written_pos
+            "unsafe SWA rewind to {new_pos}: oldest required {oldest_req} < oldest kept {oldest_kept} (max_written={}, swa_valid_from={})",
+            self.max_written_pos,
+            self.swa_valid_from
         );
         self.pos = new_pos;
         self.valid_logits = 0;
@@ -593,13 +660,11 @@ impl MuseEngine {
     /// Fallible GPU-blitted Turn-Start Checkpoint of the 39 SWA-2048 ring slabs (~99.94 MiB, ~0.2ms blit!).
     /// The 13 Global NoPE layers are linear [0..pos) and never overwrite positions < ckpt.pos during generation.
     pub fn try_save_checkpoint(&self, ckpt: &mut MusePromptCheckpoint) -> bool {
-        let mut total_bytes = 0usize;
-        for l in &self.layers {
-            if l.is_swa {
-                total_bytes += 2 * (l.kv_stride as usize) * KV_DIM * 2;
-            }
-        }
+        let total_bytes = self.swa_ckpt_bytes();
         if ckpt.swa_kv.is_none() {
+            if self.fail_ckpt_alloc {
+                return false;
+            }
             let Some(buf) = self.gpu.try_buffer(total_bytes) else { return false; };
             ckpt.swa_kv = Some(buf);
         }
@@ -617,6 +682,7 @@ impl MuseEngine {
         self.gpu.blit_copies(&copies, "muse_save_ckpt");
         ckpt.pos = self.pos;
         ckpt.max_written_pos = self.max_written_pos;
+        ckpt.swa_valid_from = self.swa_valid_from;
         true
     }
 
@@ -640,8 +706,70 @@ impl MuseEngine {
         self.gpu.blit_copies(&copies, "muse_restore_ckpt");
         self.pos = ckpt.pos;
         self.max_written_pos = ckpt.max_written_pos;
+        self.swa_valid_from = ckpt.swa_valid_from;
         self.valid_logits = 0;
         self.valid_taps = 0;
+    }
+
+    pub(crate) fn kv_buf_ref(&self) -> &Buf {
+        &self.kv_buf
+    }
+
+    pub(crate) fn layer_kv_info(&self) -> Vec<(bool, u64, u32, u32)> {
+        self.layers.iter().map(|l| (l.is_swa, l.kv_off_halves, l.kv_cap, l.kv_stride)).collect()
+    }
+
+    pub(crate) fn layer_pattern_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for (il, l) in self.layers.iter().enumerate() {
+            if il < 64 && l.is_swa {
+                mask |= 1u64 << il;
+            }
+        }
+        mask
+    }
+
+    pub(crate) fn commit_loaded_kv(
+        &mut self,
+        new_buf: Buf,
+        new_cap: usize,
+        new_bytes: usize,
+        new_meta: Vec<(u64, u32, u32)>,
+        pos: usize,
+        swa_valid_from: usize,
+        logits: Option<&[f32]>,
+    ) {
+        for (il, l) in self.layers.iter_mut().enumerate() {
+            let (off, cap, stride) = new_meta[il];
+            l.kv_off_halves = off;
+            l.kv_cap = cap;
+            l.kv_stride = stride;
+        }
+        self.kv_buf = new_buf;
+        self.global_kv_cap = new_cap;
+        self.kv_bytes = new_bytes;
+        self.pos = pos;
+        self.max_written_pos = pos;
+        self.swa_valid_from = swa_valid_from;
+        self.valid_taps = 0;
+        if let Some(ls) = logits {
+            self.install_logits(ls);
+        } else {
+            self.valid_logits = 0;
+        }
+    }
+
+    pub fn has_valid_logits(&self) -> bool {
+        self.valid_logits >= 1
+    }
+
+    pub fn install_logits(&mut self, logits: &[f32]) {
+        assert_eq!(logits.len(), self.n_vocab, "install_logits len {} != n_vocab {}", logits.len(), self.n_vocab);
+        unsafe {
+            let dst = self.logits_buf.contents().as_ptr() as *mut f32;
+            std::ptr::copy_nonoverlapping(logits.as_ptr(), dst, self.n_vocab);
+        }
+        self.valid_logits = 1;
     }
 
     #[inline]
@@ -762,10 +890,21 @@ impl MuseEngine {
                 }
             }
         }
+        let last_slot = win_path[commit_n - 1];
+        let had_last_logits = last_slot < self.valid_logits;
+        if had_last_logits && last_slot != 0 {
+            unsafe {
+                let base = self.logits_buf.contents().as_ptr() as *mut f32;
+                std::ptr::copy_nonoverlapping(base.add(last_slot * self.n_vocab), base, self.n_vocab);
+            }
+        }
         if self.valid_taps > 0 {
             self.valid_taps = commit_n;
         }
         self.rewind(p0 + commit_n);
+        if had_last_logits {
+            self.valid_logits = 1;
+        }
     }
 
     fn forward_batch_impl(
@@ -1152,7 +1291,7 @@ impl MuseEngine {
             return false;
         }
         // Always start from clean prefix checkpoint `[0..p_len)` so SWA ring & +64 mirror are exact.
-        if self.pos != p_len || self.max_written_pos != p_len {
+        if self.pos != p_len || self.max_written_pos != base_ckpt.max_written_pos || self.swa_valid_from != base_ckpt.swa_valid_from {
             if self.pos >= base_ckpt.pos {
                 self.restore_checkpoint(base_ckpt);
             } else {
@@ -1200,6 +1339,11 @@ impl MuseEngine {
             self.gpu.blit_copies(&in_copies, "swarm_stage_in");
             self.pos = end_pos;
             self.max_written_pos = end_pos;
+            let mut valid_from = base_ckpt.max_written_pos.saturating_sub(SWA_CAP).max(base_ckpt.swa_valid_from);
+            if cur_step > SWA {
+                valid_from = valid_from.max(end_pos - SWA);
+            }
+            self.swa_valid_from = valid_from;
             self.valid_logits = 0;
             self.valid_taps = 0;
         }
@@ -1607,6 +1751,8 @@ impl MuseEngine {
         }
         self.pos = target_pos;
         self.max_written_pos = self.max_written_pos.max(target_pos);
+        self.valid_logits = 0;
+        self.valid_taps = 0;
     }
 
     pub fn logits_slot(&self, slot: usize) -> &[f32] {

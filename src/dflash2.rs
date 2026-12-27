@@ -170,6 +170,7 @@ pub struct DFlash2 {
     pub injected_pos: usize,
     max_written_pos: usize,
     min_valid_pos: usize,
+    pub(crate) draft_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -189,9 +190,17 @@ impl DraftCheckpoint {
         self.max_written_pos = 0;
         self.min_valid_pos = 0;
     }
+    pub(crate) fn install_prepared(&mut self, buf: Buf, injected_pos: usize, min_valid_pos: usize) {
+        self.kv_buf = Some(buf);
+        self.injected_pos = injected_pos;
+        self.max_written_pos = injected_pos;
+        self.min_valid_pos = min_valid_pos.min(injected_pos);
+    }
     pub fn can_rewind(&self, new_pos: usize, swa: usize, swa_cap: usize) -> bool {
-        if self.kv_buf.is_none() || new_pos == 0 || new_pos > self.injected_pos { return false; }
-        let oldest_req = new_pos.saturating_sub(swa - 1);
+        if self.kv_buf.is_none() || new_pos == 0 || new_pos > self.injected_pos || new_pos < self.min_valid_pos {
+            return false;
+        }
+        let oldest_req = new_pos.saturating_sub(swa - 1).max(self.min_valid_pos);
         let oldest_kept = self.max_written_pos.saturating_sub(swa_cap).max(self.min_valid_pos);
         oldest_req >= oldest_kept
     }
@@ -377,7 +386,40 @@ impl DFlash2 {
             n_layer, e, ff, nh, nkv, hd, swa, swa_cap, block_size, conv_kernel, conv_group,
             selector_rank, selector_top_k, causal, rope_theta, rms_eps, logit_scale, softcap, softcap_post,
             mask_token_id, n_vocab: target_n_vocab, target_layers, injected_pos: 0, max_written_pos: 0, min_valid_pos: 0,
+            draft_sha256: None,
         })
+    }
+
+    pub(crate) fn gguf_ref(&self) -> &Gguf {
+        &self.gguf
+    }
+
+    pub(crate) fn kv_buf_ref(&self) -> &Buf {
+        &self.kv_buf
+    }
+
+    pub(crate) fn layer_kv_offs(&self) -> Vec<u64> {
+        self.layers.iter().map(|l| l.kv_off_halves).collect()
+    }
+
+    pub(crate) fn valid_kv_range(&self) -> (usize, usize) {
+        let start = self.min_valid_pos.max(self.max_written_pos.saturating_sub(self.swa_cap));
+        if start < self.injected_pos {
+            (start, self.injected_pos)
+        } else {
+            (self.injected_pos, self.injected_pos)
+        }
+    }
+
+    pub(crate) fn commit_loaded_kv(&mut self, staged_bytes: &[u8], injected_pos: usize, min_valid_pos: usize) {
+        assert_eq!(staged_bytes.len(), self.kv_buf.length(), "draft KV staging size mismatch");
+        unsafe {
+            let dst = self.kv_buf.contents().as_ptr() as *mut u8;
+            std::ptr::copy_nonoverlapping(staged_bytes.as_ptr(), dst, staged_bytes.len());
+        }
+        self.injected_pos = injected_pos;
+        self.max_written_pos = injected_pos;
+        self.min_valid_pos = min_valid_pos.min(injected_pos);
     }
 
     pub fn reset(&mut self) {
