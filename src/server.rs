@@ -359,8 +359,272 @@ struct ActiveSession {
     prefix: Vec<u32>,
     prefix_logits: Vec<f32>,
     base_ckpt: MusePromptCheckpoint,
+    df_base_ckpt: DraftCheckpoint,
     swarm: crate::engine::SwarmState,
     slots: Vec<SessionSlotState>,
+}
+
+#[derive(Default, Debug, Clone)]
+pub(crate) struct B1GearShiftOut {
+    pub finish_reason: Option<&'static str>,
+    pub b1_tail_tokens: usize,
+    pub tree_rounds: usize,
+    pub scalar_steps: usize,
+    pub total_acc: usize,
+    pub gear_shift_ms: f64,
+    pub export_ms: f64,
+    pub fallback_count: usize,
+    pub lenient_hits: usize,
+}
+
+/// Shared strict `B=1` DFlash-2 Tree N=16 straggler continuation helper for `/swarm_generate` and `/session/step`.
+/// Enforces:
+/// - Strict target distribution (`think_alpha = 0.0`, `lenient_hits = 0`)
+/// - Exact terminal-boundary tree walk (zero surplus RNG draws; final emitted token stays uncommitted)
+/// - Lossless SWA + Global KV stage-in / export (guaranteed pre-round swarm capacity in session mode)
+/// - Always restores BOTH `base_ckpt` and `df_base_ckpt` on exit so prefix caches stay 100% intact.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_b1_dflash_tail(
+    eng: &mut MuseEngine,
+    df: &mut DFlash2,
+    swarm: &mut crate::engine::SwarmState,
+    slot: usize,
+    base_ckpt: &MusePromptCheckpoint,
+    df_base_ckpt: &DraftCheckpoint,
+    pending: &mut u32,
+    gen: &mut Vec<u32>,
+    mut committed_tokens: Option<&mut Vec<u32>>,
+    max_gen: usize,
+    export_to_swarm: bool,
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+    stop_tokens: &[u32],
+    rng: &mut Rng,
+) -> B1GearShiftOut {
+    let mut out = B1GearShiftOut::default();
+    let prefix_len = swarm.prefix_len;
+    let start_step = swarm.worker_steps[slot];
+
+    if gen.len() >= max_gen || start_step >= swarm.max_tail {
+        out.finish_reason = Some("length");
+        return out;
+    }
+    if !base_ckpt.is_valid()
+        || base_ckpt.pos != prefix_len
+        || !df_base_ckpt.is_valid()
+        || df_base_ckpt.injected_pos != prefix_len
+    {
+        out.fallback_count = 1;
+        return out;
+    }
+
+    let bs = df.block_size;
+    let rem_ctx0 = eng.max_ctx.saturating_sub(prefix_len + start_step);
+    if rem_ctx0 == 0 {
+        out.finish_reason = Some("length");
+        return out;
+    }
+    if export_to_swarm && rem_ctx0 < bs {
+        out.fallback_count = 1;
+        return out;
+    }
+
+    // In session mode, ensure round-1 swarm capacity BEFORE staging so OOM fails cleanly with zero blit cost.
+    if export_to_swarm {
+        let rem_gen0 = max_gen - gen.len();
+        let rem_tail0 = swarm.max_tail - start_step;
+        let first_max_commit = bs.min(rem_gen0).min(rem_tail0);
+        if start_step + first_max_commit > swarm.global_cap
+            && !eng.try_grow_swarm(swarm, start_step + first_max_commit - 1)
+        {
+            out.fallback_count = 1;
+            return out;
+        }
+    }
+
+    let t_gs = Instant::now();
+    let mut fell_back = false;
+    let mut staged = rem_ctx0 >= bs && eng.stage_swarm_slot_in(swarm, slot, base_ckpt, bs);
+    if !staged && !export_to_swarm {
+        // One-shot mode: if `< bs` native ctx slots remain OR full-block KV growth fails, still try
+        // 1-token staging so scalar decoding can finish directly on the staged engine without swarm growth!
+        if eng.stage_swarm_slot_in(swarm, slot, base_ckpt, 1) {
+            staged = true;
+            fell_back = true;
+        }
+    }
+    if !staged {
+        out.fallback_count = 1;
+        return out;
+    }
+    if !fell_back {
+        if start_step > 0 {
+            df.reset();
+            df.skip_prefill(prefix_len + start_step);
+        } else if df.injected_pos != prefix_len {
+            df.restore_checkpoint(df_base_ckpt);
+        }
+    }
+    out.gear_shift_ms = t_gs.elapsed().as_secs_f64() * 1000.0;
+
+    let mut cur_step = start_step;
+    let mut commit_path: Vec<usize> = Vec::with_capacity(bs);
+
+    while !fell_back {
+        let rem_gen = max_gen.saturating_sub(gen.len());
+        let rem_tail = swarm.max_tail.saturating_sub(cur_step);
+        if rem_gen == 0 || rem_tail == 0 {
+            out.finish_reason = Some("length");
+            break;
+        }
+        let p0 = eng.pos;
+        debug_assert_eq!(p0, prefix_len + cur_step);
+        debug_assert_eq!(df.injected_pos, p0);
+
+        let rem_ctx = eng.max_ctx.saturating_sub(p0);
+        if rem_ctx < bs {
+            fell_back = true;
+            break;
+        }
+        let max_round_commit = bs.min(rem_gen).min(rem_tail);
+        if !eng.try_grow_kv(p0 + bs) {
+            fell_back = true;
+            break;
+        }
+        if export_to_swarm
+            && cur_step + max_round_commit > swarm.global_cap
+            && !eng.try_grow_swarm(swarm, cur_step + max_round_commit - 1)
+        {
+            fell_back = true;
+            break;
+        }
+
+        let tree = df.draft_tree(&eng.w_buf, eng.emb, eng.out_w, *pending, p0);
+        eng.forward_batch_tree(&tree.toks, &tree.depth, &tree.mask, 2, true);
+
+        // Strict target walk: check stop/max_gen/max_tail IMMEDIATELY per step so we NEVER draw
+        // surplus RNG or commit a terminal emitted token!
+        commit_path.clear();
+        commit_path.push(0);
+        let mut cur = 0usize;
+        let mut emitted = 0usize;
+        let mut terminal: Option<&'static str> = None;
+
+        loop {
+            let y = if temp <= 0.0 {
+                eng.argmax_slot(cur).0
+            } else {
+                sample_logits(eng.logits_slot(cur), temp, top_k, top_p, min_p, rng)
+            };
+            gen.push(y);
+            emitted += 1;
+
+            if stop_tokens.contains(&y) {
+                terminal = Some("stop");
+                break;
+            }
+            if gen.len() >= max_gen || cur_step + commit_path.len() >= swarm.max_tail {
+                terminal = Some("length");
+                break;
+            }
+            if let Some(&ch) = tree.children[cur].iter().find(|&&c| tree.toks[c] == y) {
+                commit_path.push(ch);
+                cur = ch;
+            } else {
+                *pending = y;
+                break;
+            }
+        }
+
+        let commit_n = commit_path.len();
+        debug_assert_eq!(commit_n, emitted);
+        if let Some(ct) = committed_tokens.as_deref_mut() {
+            for &ni in &commit_path {
+                ct.push(tree.toks[ni]);
+            }
+        }
+        if terminal.is_none() || export_to_swarm {
+            eng.compact_tree_commit(p0, &commit_path);
+            if terminal.is_none() {
+                df.inject(&eng.tap_buf, p0, commit_n);
+            }
+        }
+        cur_step += commit_n;
+        out.tree_rounds += 1;
+        out.total_acc += commit_n;
+        out.b1_tail_tokens += emitted;
+
+        if let Some(fin) = terminal {
+            out.finish_reason = Some(fin);
+            break;
+        }
+    }
+
+    // One-shot mode (`export_to_swarm == false`): if we exited the tree loop due to `< bs` ctx
+    // or `try_grow_kv(p0 + bs)` OOM, finish directly on the already-staged engine via scalar m=1
+    // before falling back or declaring OOM (avoids needless swarm growth during one-shot OOM!).
+    if fell_back && !export_to_swarm {
+        while gen.len() < max_gen && cur_step < swarm.max_tail && eng.pos < eng.max_ctx {
+            if !eng.try_grow_kv(eng.pos + 1) {
+                break;
+            }
+            eng.forward_batch(&[*pending], 1, false);
+            cur_step += 1;
+            out.scalar_steps += 1;
+            let nt = sample_logits(eng.logits(), temp, top_k, top_p, min_p, rng);
+            gen.push(nt);
+            out.b1_tail_tokens += 1;
+            if stop_tokens.contains(&nt) {
+                out.finish_reason = Some("stop");
+                fell_back = false;
+                break;
+            }
+            if gen.len() >= max_gen || cur_step >= swarm.max_tail {
+                out.finish_reason = Some("length");
+                fell_back = false;
+                break;
+            }
+            *pending = nt;
+        }
+    }
+
+    let t_exp = Instant::now();
+    if export_to_swarm {
+        if cur_step > start_step {
+            eng.export_swarm_slot_out(swarm, slot, start_step, cur_step);
+        }
+        eng.restore_checkpoint(base_ckpt);
+        df.restore_checkpoint(df_base_ckpt);
+        if fell_back {
+            let _ = eng.try_shrink_kv_to(prefix_len);
+            out.fallback_count = 1;
+        }
+    } else {
+        if fell_back {
+            // Still unfinished after scalar fallback -> export if swarm can hold it, else return OOM.
+            let can_export = cur_step == start_step
+                || cur_step <= swarm.global_cap
+                || eng.try_grow_swarm(swarm, cur_step - 1);
+            if can_export {
+                if cur_step > start_step {
+                    eng.export_swarm_slot_out(swarm, slot, start_step, cur_step);
+                }
+                out.fallback_count = 1;
+            } else {
+                out.finish_reason = Some("oom");
+                out.fallback_count = 1;
+            }
+        }
+        eng.restore_checkpoint(base_ckpt);
+        df.restore_checkpoint(df_base_ckpt);
+        if fell_back {
+            let _ = eng.try_shrink_kv_to(prefix_len);
+        }
+    }
+    out.export_ms = t_exp.elapsed().as_secs_f64() * 1000.0;
+    out
 }
 
 fn handle_conn(
@@ -1064,17 +1328,65 @@ fn handle_swarm_generate(
         }
     }
 
+    let mut b1_tail_tokens = 0usize;
+    let mut gear_shift_ms = 0.0f64;
+    let mut tree_rounds = 0usize;
+    let mut total_tree_acc = 0usize;
+    let mut export_ms = 0.0f64;
+    let mut fallback_count = 0usize;
+    let lenient_hits = 0usize;
+
     if !active_slots.is_empty() {
         let mut step_toks: Vec<u32> = Vec::with_capacity(n_workers);
         let mut next_active: Vec<u32> = Vec::with_capacity(n_workers);
+        let mut gear_shift_disabled = false;
 
         while !active_slots.is_empty() {
+            if active_slots.len() == 1 && !gear_shift_disabled {
+                if let Some(d) = df.as_mut() {
+                    let ckpt_ok = cache.tokens == prefix
+                        && cache.eng_ckpt.is_valid()
+                        && cache.eng_ckpt.pos == prefix.len()
+                        && cache.df_ckpt.is_valid()
+                        && cache.df_ckpt.injected_pos == prefix.len();
+                    if ckpt_ok {
+                        let w = active_slots[0] as usize;
+                        let gs = run_b1_dflash_tail(
+                            eng, d, &mut swarm, w, &cache.eng_ckpt, &cache.df_ckpt,
+                            &mut pending_next[w], &mut gens[w], None, worker_max_gen[w],
+                            false, temp, top_k, top_p, min_p, &stop_tokens, &mut rngs[w],
+                        );
+                        b1_tail_tokens += gs.b1_tail_tokens;
+                        gear_shift_ms += gs.gear_shift_ms;
+                        tree_rounds += gs.tree_rounds;
+                        total_tree_acc += gs.total_acc;
+                        export_ms += gs.export_ms;
+                        fallback_count += gs.fallback_count;
+                        total_gen_toks += gs.b1_tail_tokens;
+                        decode_gen_toks += gs.b1_tail_tokens;
+                        steps += gs.tree_rounds + gs.scalar_steps;
+                        if let Some(fin) = gs.finish_reason {
+                            finish_reasons[w] = fin;
+                            active_slots.clear();
+                            break;
+                        }
+                        gear_shift_disabled = true;
+                    } else {
+                        gear_shift_disabled = true;
+                    }
+                }
+            }
+
             let max_st = active_slots.iter().map(|&s| swarm.worker_steps[s as usize]).max().unwrap_or(0);
             if max_st >= swarm.global_cap && !eng.try_grow_swarm(&mut swarm, max_st) {
-                return format!(
-                    r#"{{"error":"swarm kv growth allocation failed at tail step {max_st} (global_cap={})"}}"#,
-                    swarm.global_cap
-                );
+                // Reclaim any temporary staging headroom in self.kv_buf and retry once before marking OOM!
+                let _ = eng.try_shrink_kv_to(prefix.len());
+                if !eng.try_grow_swarm(&mut swarm, max_st) {
+                    for &s in &active_slots {
+                        finish_reasons[s as usize] = "oom";
+                    }
+                    break;
+                }
             }
             step_toks.clear();
             for &s in &active_slots {
@@ -1111,12 +1423,14 @@ fn handle_swarm_generate(
     } else {
         0.0
     };
+    let mean_acc = if tree_rounds > 0 { total_tree_acc as f64 / tree_rounds as f64 } else { 0.0 };
     eprintln!(
-        "[muse-metal swarm] workers={} prefix={} (cached={}, prefill={:.1}ms, suf_pre={:.1}ms) steps={} gen_tok={} ({:.1}ms, {:.1} agg tok/s)",
-        n_workers, prefix.len(), start_idx, prefill_ms, suffix_prefill_ms, steps, total_gen_toks, decode_ms, agg_tps
+        "[muse-metal swarm] workers={} prefix={} (cached={}, prefill={:.1}ms, suf_pre={:.1}ms) steps={} gen_tok={} ({:.1}ms, {:.1} agg tok/s) b1_tail={} gs_ms={:.1} rounds={} mean_acc={:.2} exp_ms={:.1} fb={} lenient={}",
+        n_workers, prefix.len(), start_idx, prefill_ms, suffix_prefill_ms, steps, total_gen_toks, decode_ms, agg_tps,
+        b1_tail_tokens, gear_shift_ms, tree_rounds, mean_acc, export_ms, fallback_count, lenient_hits
     );
 
-    let mut out = String::with_capacity(total_gen_toks * 7 + n_workers * 64 + 128);
+    let mut out = String::with_capacity(total_gen_toks * 7 + n_workers * 64 + 256);
     out.push_str(r#"{"workers":["#);
     for w in 0..n_workers {
         if w > 0 { out.push(','); }
@@ -1128,8 +1442,9 @@ fn handle_swarm_generate(
         out.push_str(&format!(r#"],"finish_reason":"{}"}}"#, finish_reasons[w]));
     }
     out.push_str(&format!(
-        r#"],"prefix_tokens":{},"cached_tokens":{},"prefill_ms":{:.2},"suffix_prefill_ms":{:.2},"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2}}}"#,
-        prefix.len(), start_idx, total_prefill_ms, suffix_prefill_ms, decode_ms, steps, total_gen_toks, agg_tps
+        r#"],"prefix_tokens":{},"cached_tokens":{},"prefill_ms":{:.2},"suffix_prefill_ms":{:.2},"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2},"b1_tail_tokens":{},"gear_shift_ms":{:.2},"tree_rounds":{},"mean_acc":{:.2},"export_ms":{:.2},"fallback_count":{},"lenient_hits":{}}}"#,
+        prefix.len(), start_idx, total_prefill_ms, suffix_prefill_ms, decode_ms, steps, total_gen_toks, agg_tps,
+        b1_tail_tokens, gear_shift_ms, tree_rounds, mean_acc, export_ms, fallback_count, lenient_hits
     ));
     out
 }
@@ -1201,6 +1516,10 @@ fn handle_session_open(
     if !eng.try_save_checkpoint(&mut base_ckpt) {
         return r#"{"error":"session checkpoint buffer allocation failed"}"#.to_string();
     }
+    let mut df_base_ckpt = DraftCheckpoint::default();
+    if let Some(d) = df.as_ref() {
+        let _ = d.try_save_checkpoint(&mut df_base_ckpt);
+    }
 
     let max_tail = eng.max_ctx.saturating_sub(prefix.len());
     let Some(swarm) = eng.try_init_swarm(max_workers, max_tail) else {
@@ -1228,6 +1547,7 @@ fn handle_session_open(
         prefix: prefix.clone(),
         prefix_logits,
         base_ckpt,
+        df_base_ckpt,
         swarm,
         slots,
     });
@@ -1322,7 +1642,8 @@ fn handle_session_step(
 
     // Atomic preflight: ensure prefix checkpoint & KV growth succeed BEFORE mutating any slot state!
     let mut prefix_resync_ms = 0.0f64;
-    if *cached_tokens != sess.prefix || eng.pos != sess.prefix.len() {
+    let df_pos_desynced = df.as_ref().map_or(false, |d| d.injected_pos != sess.prefix.len());
+    if *cached_tokens != sess.prefix || eng.pos != sess.prefix.len() || df_pos_desynced {
         let (_, ms) = match sync_prefix_kv(&sess.prefix, eng, df, cached_tokens, cache, true) {
             Ok(v) => v,
             Err(msg) => return format!(r#"{{"error":"{msg}"}}"#),
@@ -1331,6 +1652,13 @@ fn handle_session_step(
         sess.prefix_logits = eng.logits().to_vec();
         if !eng.try_save_checkpoint(&mut sess.base_ckpt) {
             return r#"{"error":"session checkpoint buffer allocation failed during prefix resync"}"#.to_string();
+        }
+        if let Some(d) = df.as_ref() {
+            let _ = d.try_save_checkpoint(&mut sess.df_base_ckpt);
+        }
+    } else if let Some(d) = df.as_ref() {
+        if !sess.df_base_ckpt.is_valid() || sess.df_base_ckpt.injected_pos != sess.prefix.len() {
+            let _ = d.try_save_checkpoint(&mut sess.df_base_ckpt);
         }
     }
     if !eng.try_grow_kv(sess.prefix.len() + max_needed_tail) {
@@ -1463,12 +1791,57 @@ fn handle_session_step(
         }
     }
 
+    let mut b1_tail_tokens = 0usize;
+    let mut gear_shift_ms = 0.0f64;
+    let mut tree_rounds = 0usize;
+    let mut total_tree_acc = 0usize;
+    let mut export_ms = 0.0f64;
+    let mut fallback_count = 0usize;
+    let lenient_hits = 0usize;
+
     if !active_indices.is_empty() {
         let mut active_slots: Vec<u32> = Vec::with_capacity(n_req);
         let mut step_toks: Vec<u32> = Vec::with_capacity(n_req);
         let mut next_active: Vec<usize> = Vec::with_capacity(n_req);
+        let mut gear_shift_disabled = false;
 
         while !active_indices.is_empty() {
+            if active_indices.len() == 1 && !gear_shift_disabled {
+                if let Some(d) = df.as_mut() {
+                    if sess.base_ckpt.is_valid()
+                        && sess.base_ckpt.pos == sess.prefix.len()
+                        && sess.df_base_ckpt.is_valid()
+                        && sess.df_base_ckpt.injected_pos == sess.prefix.len()
+                    {
+                        let i = active_indices[0];
+                        let s = req_slots[i] as usize;
+                        let slot_st = &mut sess.slots[s];
+                        let gs = run_b1_dflash_tail(
+                            eng, d, &mut sess.swarm, s, &sess.base_ckpt, &sess.df_base_ckpt,
+                            &mut pending_next[i], &mut gens[i], Some(&mut slot_st.committed_tokens),
+                            worker_max_gen[i], true, temp, top_k, top_p, min_p, &stop_tokens, &mut slot_st.rng,
+                        );
+                        b1_tail_tokens += gs.b1_tail_tokens;
+                        gear_shift_ms += gs.gear_shift_ms;
+                        tree_rounds += gs.tree_rounds;
+                        total_tree_acc += gs.total_acc;
+                        export_ms += gs.export_ms;
+                        fallback_count += gs.fallback_count;
+                        total_gen_toks += gs.b1_tail_tokens;
+                        decode_gen_toks += gs.b1_tail_tokens;
+                        steps += gs.tree_rounds;
+                        if let Some(fin) = gs.finish_reason {
+                            finish_reasons[i] = fin;
+                            active_indices.clear();
+                            break;
+                        }
+                        gear_shift_disabled = true;
+                    } else {
+                        gear_shift_disabled = true;
+                    }
+                }
+            }
+
             let max_st = active_indices
                 .iter()
                 .map(|&i| sess.swarm.worker_steps[req_slots[i] as usize])
@@ -1525,17 +1898,19 @@ fn handle_session_step(
     } else {
         0.0
     };
+    let mean_acc = if tree_rounds > 0 { total_tree_acc as f64 / tree_rounds as f64 } else { 0.0 };
     eprintln!(
-        "[muse-metal session/step] id={} ready={} inc_pre={} replay={} resets={} hits={} pre_ms={:.1} steps={} gen={} ({:.1}ms, {:.1} agg tok/s) kv={:.2}GiB eng_kv={:.2}GiB gpu={:.2}/{:.2}GiB",
+        "[muse-metal session/step] id={} ready={} inc_pre={} replay={} resets={} hits={} pre_ms={:.1} steps={} gen={} ({:.1}ms, {:.1} agg tok/s) b1_tail={} gs_ms={:.1} rounds={} mean_acc={:.2} exp_ms={:.1} fb={} lenient={} kv={:.2}GiB eng_kv={:.2}GiB gpu={:.2}/{:.2}GiB",
         sess.session_id, n_req, inc_prefill_toks, replay_prefill_toks, slot_resets, slot_cache_hits,
         append_prefill_ms + prefix_resync_ms, steps, total_gen_toks, decode_ms, agg_tps,
+        b1_tail_tokens, gear_shift_ms, tree_rounds, mean_acc, export_ms, fallback_count, lenient_hits,
         sess.swarm.kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         eng.kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         eng.gpu.current_allocated_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
         eng.gpu.recommended_working_set_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
     );
 
-    let mut out = String::with_capacity(total_gen_toks * 7 + n_req * 96 + 256);
+    let mut out = String::with_capacity(total_gen_toks * 7 + n_req * 96 + 384);
     out.push_str(r#"{"workers":["#);
     for i in 0..n_req {
         if i > 0 { out.push(','); }
@@ -1548,8 +1923,9 @@ fn handle_session_step(
         out.push_str(&format!(r#"],"finish_reason":"{}"}}"#, finish_reasons[i]));
     }
     out.push_str(&format!(
-        r#"],"session_id":{},"prefix_resync_ms":{:.2},"append_prefill_ms":{:.2},"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2},"incremental_prefill_tokens":{},"replayed_prefill_tokens":{},"slot_resets":{},"slot_cache_hits":{},"kv_bytes":{}}}"#,
+        r#"],"session_id":{},"prefix_resync_ms":{:.2},"append_prefill_ms":{:.2},"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2},"b1_tail_tokens":{},"gear_shift_ms":{:.2},"tree_rounds":{},"mean_acc":{:.2},"export_ms":{:.2},"fallback_count":{},"lenient_hits":{},"incremental_prefill_tokens":{},"replayed_prefill_tokens":{},"slot_resets":{},"slot_cache_hits":{},"kv_bytes":{}}}"#,
         sess.session_id, prefix_resync_ms, append_prefill_ms, decode_ms, steps, total_gen_toks, agg_tps,
+        b1_tail_tokens, gear_shift_ms, tree_rounds, mean_acc, export_ms, fallback_count, lenient_hits,
         inc_prefill_toks, replay_prefill_toks, slot_resets, slot_cache_hits, sess.swarm.kv_bytes
     ));
     out

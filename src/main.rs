@@ -20,6 +20,7 @@ fn main() {
     let mut verify_bench: bool = false;
     let mut long_bench: bool = false;
     let mut selftest: bool = false;
+    let mut selftest_12: bool = false;
     let mut draft_path: Option<String> = None;
     let mut spec_parity: bool = false;
     let mut bench_think: bool = false;
@@ -40,6 +41,7 @@ fn main() {
             "--verify-bench" => { verify_bench = true; }
             "--long-bench" => { long_bench = true; }
             "--selftest" => { selftest = true; }
+            "--selftest-12" => { selftest_12 = true; }
             "--spec-parity" => { spec_parity = true; }
             "--bench-think" => { bench_think = true; }
             "--swarm-demo" => { swarm_demo = true; }
@@ -57,8 +59,18 @@ fn main() {
     }
 
     let mut eng = MuseEngine::load(&model).expect("load model");
-    if selftest {
-        run_selftest(&mut eng);
+    if selftest || selftest_12 {
+        let mut df = draft_path.map(|dp| {
+            let d = DFlash2::load(&dp, eng.n_vocab, Some(&eng.gpu)).expect("load dflash2");
+            assert_eq!(d.target_layers.as_slice(), &engine::DFLASH_TAPS, "DFlash2 target_layers mismatch");
+            d
+        });
+        if selftest_12 {
+            let mut d = df.expect("--selftest-12 requires --draft");
+            run_selftest_12_gearshift(&mut eng, &mut d);
+        } else {
+            run_selftest(&mut eng, df.as_mut());
+        }
         return;
     }
     if long_bench {
@@ -251,7 +263,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
 }
 
-fn run_selftest(eng: &mut MuseEngine) {
+fn run_selftest(eng: &mut MuseEngine, df: Option<&mut DFlash2>) {
     assert!(eng.max_ctx >= 4900, "--selftest requires -c >= 4900 (got {})", eng.max_ctx);
     let prompt: Vec<u32> = (0..32).map(|k| if k == 0 { 200000 } else { 1000 + (k * 73) % 5000 }).collect();
 
@@ -718,7 +730,674 @@ fn run_selftest(eng: &mut MuseEngine) {
     }
     assert!(d_sw11 < 5e-2, "sw11 populated resize diff too high: {d_sw11}");
     println!("[PASS] 11. Dynamic KV Growth (8K->16K), Shrink+SWA-Evict Ckpt (16K->8K), & Unaligned 8K Populated Swarm (16383->16384->24576): grow={d_grow:.6}, shrink={d_shrink:.6}, sw={d_sw11:.6}");
+
+    if let Some(d) = df {
+        run_selftest_12_gearshift(eng, d);
+    } else {
+        println!("[SKIP] 12. Dynamic B=1 DFlash-2 Gear-Shift (pass --draft <dflash.gguf> to run Selftest #12)");
+    }
     println!("ALL SELFTESTS PASSED!");
+}
+
+fn run_selftest_12_gearshift(eng: &mut MuseEngine, df: &mut DFlash2) {
+    use dflash2::DraftCheckpoint;
+    use engine::MusePromptCheckpoint;
+    use server::{run_b1_dflash_tail, sample_logits, target_dist, Rng, TOK_EOS, TOK_EOT, TOK_MSG, TOK_START};
+
+    // Helper: prefill engine + draft and save both checkpoints at `prefix`.
+    let sync_both = |eng: &mut MuseEngine,
+                     df: &mut DFlash2,
+                     prefix: &[u32]|
+     -> (MusePromptCheckpoint, DraftCheckpoint, Vec<f32>) {
+        eng.reset();
+        df.reset();
+        let _ = eng.try_shrink_kv_to(prefix.len());
+        assert!(eng.try_grow_kv(prefix.len()), "selftest12 prefix kv grow failed");
+        let inject_start = prefix.len().saturating_sub(df.swa_cap);
+        let mut off = 0usize;
+        while off < prefix.len() {
+            let end = (off + engine::MAX_BATCH).min(prefix.len());
+            let is_last = end == prefix.len();
+            let need_inj = end > inject_start;
+            let p0 = eng.pos;
+            eng.forward_batch(&prefix[off..end], u8::from(is_last), need_inj);
+            if need_inj {
+                df.inject(&eng.tap_buf, p0, end - off);
+            } else {
+                df.skip_prefill(end - off);
+            }
+            off = end;
+        }
+        let logits = eng.logits().to_vec();
+        let mut e_ckpt = MusePromptCheckpoint::default();
+        let mut d_ckpt = DraftCheckpoint::default();
+        assert!(eng.try_save_checkpoint(&mut e_ckpt), "selftest12 save eng ckpt");
+        assert!(df.try_save_checkpoint(&mut d_ckpt), "selftest12 save df ckpt");
+        (e_ckpt, d_ckpt, logits)
+    };
+
+    // (1) Cold draft isolation: poison prior draft KV with two distinct histories, then verify
+    //     reset() + skip_prefill() produces IDENTICAL finite draft trees at history lengths 0, 1, 63, 64!
+    {
+        let poison_a: Vec<u32> = (0..128usize).map(|k| if k == 0 { 200000 } else { 700 + k as u32 }).collect();
+        let poison_b: Vec<u32> = (0..128usize).map(|k| if k == 0 { 200000 } else { 4200 + (k * 7) as u32 }).collect();
+        let tail64: Vec<u32> = (0..64usize).map(|k| 1500 + (k * 11) as u32).collect();
+        for &hist_len in &[0usize, 1, 63, 64] {
+            let mut results: Vec<(Vec<u32>, [u32; 16], [u32; 16])> = Vec::new();
+            for poison in [&poison_a, &poison_b] {
+                eng.reset();
+                df.reset();
+                eng.forward_batch(&poison[..64], 0, true);
+                df.inject(&eng.tap_buf, 0, 64);
+                eng.forward_batch(&poison[64..128], 0, true);
+                df.inject(&eng.tap_buf, 64, 64);
+
+                eng.reset();
+                df.reset();
+                let base_p = 256usize;
+                let base_toks: Vec<u32> = (0..base_p).map(|k| if k == 0 { 200000 } else { 900 + (k % 500) as u32 }).collect();
+                eng.prefill(&base_toks, 64);
+                df.skip_prefill(base_p);
+                if hist_len > 0 {
+                    eng.forward_batch(&tail64[..hist_len], 0, true);
+                    df.inject(&eng.tap_buf, base_p, hist_len);
+                }
+                let t = df.draft_tree(&eng.w_buf, eng.emb, eng.out_w, 1234, base_p + hist_len);
+                assert_eq!(t.toks.len(), df.block_size);
+                assert!(t.toks.iter().all(|&id| (id as usize) < eng.n_vocab), "cold draft out-of-vocab token");
+                results.push((t.toks, t.depth, t.mask));
+            }
+            assert_eq!(results[0], results[1], "selftest12 cold draft poisoned at hist_len={hist_len}");
+        }
+        println!("  [12.1] cold draft poisoning (hist=0,1,63,64): PASS");
+    }
+
+    // (2) SWA simultaneous dual-ring wrap (`P = 3584, C = 4091` -> crosses BOTH engine 2560 & swarm 2048 after 5 toks!)
+    let d_swa_wrap = {
+        let p_len = 3584usize;
+        let c_len = 4091usize;
+        let pre: Vec<u32> = (0..p_len).map(|k| if k == 0 { 200000 } else { (600 + (k * 37) % 6000) as u32 }).collect();
+        let tail: Vec<u32> = (0..c_len).map(|k| (2000 + (k * 53) % 7000) as u32).collect();
+        let (e_ckpt, d_ckpt, _) = sync_both(eng, df, &pre);
+        let mut sw = eng.init_swarm(2, c_len + 128);
+        let init_logits = eng.append_swarm_tokens(&mut sw, 0, &tail, &e_ckpt).expect("swa wrap append");
+        assert_eq!(sw.worker_steps[0], c_len);
+
+        let mut rng = Rng::new(77);
+        let first = argmax_vec(&init_logits);
+        let mut pending = first;
+        let mut gen = vec![first];
+        let mut committed = tail.clone();
+        let gs = run_b1_dflash_tail(
+            eng, df, &mut sw, 0, &e_ckpt, &d_ckpt,
+            &mut pending, &mut gen, Some(&mut committed),
+            1 + 16, true, 0.0, 64, 0.95, 0.05, &[TOK_EOS, TOK_EOT], &mut rng,
+        );
+        assert_eq!(gs.finish_reason, Some("length"));
+        assert_eq!(gs.b1_tail_tokens, 16);
+        assert_eq!(gs.lenient_hits, 0);
+        assert_eq!(sw.worker_steps[0], c_len + 16);
+        assert_eq!(committed.len(), sw.worker_steps[0]);
+        assert_eq!(eng.pos, p_len);
+        assert_eq!(df.injected_pos, p_len);
+
+        // Step one more bare swarm token on slot 0 and compare against clean from-scratch full prefill!
+        let probe_tok = 4321u32;
+        eng.forward_swarm_step_slots(&mut sw, &[0], &[probe_tok], None);
+        let got_l = sw.logits_slot(0).to_vec();
+
+        eng.reset();
+        let mut full = pre.clone();
+        full.extend_from_slice(&committed);
+        full.push(probe_tok);
+        eng.prefill(&full, 64);
+        let d = max_abs_diff(eng.logits(), &got_l);
+        assert_eq!(eng.argmax().0, argmax_vec(&got_l), "selftest12 swa wrap argmax mismatch (diff={d})");
+        assert!(d < 5e-2, "selftest12 swa wrap diff too high: {d}");
+        println!("  [12.2] dual-ring SWA wrap (P=3584, C=4091): PASS (diff={d:.5})");
+        d
+    };
+
+    // (3) Terminal boundaries (root stop, accepted-child stop, leaf/mismatch stop + rem budgets 0,1,2,15,16,17)
+    //     Verify exact RNG consumption (zero surplus draws!) and final-token non-commitment!
+    {
+        let pre: Vec<u32> = (0..128usize).map(|k| if k == 0 { 200000 } else { (1000 + (k * 29) % 4000) as u32 }).collect();
+        let tail: Vec<u32> = (0..20usize).map(|k| 3000 + k as u32).collect();
+        let (e_ckpt, d_ckpt, _) = sync_both(eng, df, &pre);
+
+        // Budgets rem in {0, 1, 2, 15, 16, 17} at temp=0.6
+        for &rem in &[0usize, 1, 2, 15, 16, 17] {
+            let mut sw = eng.init_swarm(2, 256);
+            let l0 = eng.append_swarm_tokens(&mut sw, 0, &tail, &e_ckpt).expect("term append");
+            let mut rng = Rng::new(12345 + rem as u64);
+            let first = sample_logits(&l0, 0.6, 64, 0.95, 0.05, &mut rng);
+            let mut ref_rng = Rng::new(12345 + rem as u64);
+            let _ = sample_logits(&l0, 0.6, 64, 0.95, 0.05, &mut ref_rng);
+            for _ in 0..rem { let _ = ref_rng.next_f64(); }
+
+            let mut pending = first;
+            let mut gen = vec![first];
+            let mut committed = tail.clone();
+            let gs = run_b1_dflash_tail(
+                eng, df, &mut sw, 0, &e_ckpt, &d_ckpt,
+                &mut pending, &mut gen, Some(&mut committed),
+                1 + rem, true, 0.6, 64, 0.95, 0.05, &[], &mut rng,
+            );
+            assert_eq!(gs.finish_reason, Some("length"), "rem={rem} finish_reason");
+            assert_eq!(gs.b1_tail_tokens, rem, "rem={rem} emitted");
+            assert_eq!(gen.len(), 1 + rem, "rem={rem} gen len");
+            assert_eq!(sw.worker_steps[0], tail.len() + rem, "rem={rem} worker_steps");
+            assert_eq!(committed.len(), sw.worker_steps[0], "rem={rem} committed len");
+            assert_eq!(rng.next_f64().to_bits(), ref_rng.next_f64().to_bits(), "rem={rem} RNG drift (surplus draws!)");
+        }
+
+        // Verified tree-boundary stop tests (stochastic temp=0.6) on a real tokenized prose prompt:
+        // Probe up to 12 rounds so DFlash-2 warms up from cold skip_prefill and independently captures
+        // a fresh root stop (always at idx 0), a fresh accepted-child stop, and a fresh leaf/mismatch stop!
+        {
+            let tok_b = tokenizer::Tokenizer::load(&eng.gguf);
+            let mut pre_b = vec![200000u32, TOK_START];
+            pre_b.extend(tok_b.encode("user", false));
+            pre_b.push(TOK_MSG);
+            pre_b.extend(tok_b.encode("Explain how merge sort achieves O(n log n) time complexity step by step in concise technical English.", false));
+            pre_b.push(TOK_EOT);
+            pre_b.push(TOK_START);
+            pre_b.extend(tok_b.encode("assistant", false));
+            pre_b.push(TOK_MSG);
+            let tail_b = tok_b.encode("Merge sort is a classic divide-and-conquer sorting algorithm that recursively splits an array into two halves,", false);
+            let (e_ckpt_b, d_ckpt_b, _) = sync_both(eng, df, &pre_b);
+            let mut sw_p = eng.init_swarm(2, 512);
+            let l0 = eng.append_swarm_tokens(&mut sw_p, 0, &tail_b, &e_ckpt_b).expect("stop probe append");
+            let mut found_case: Option<(u64, u32, Vec<u32>, usize, usize, usize)> = None; // (seed, first, all_emitted, root_abs, child_abs, leaf_abs)
+            for cand_seed in 100u64..115 {
+                let mut rng_p = Rng::new(cand_seed);
+                let first = sample_logits(&l0, 0.6, 64, 0.95, 0.05, &mut rng_p);
+                assert!(eng.stage_swarm_slot_in(&sw_p, 0, &e_ckpt_b, df.block_size));
+                df.reset();
+                df.skip_prefill(pre_b.len() + tail_b.len());
+                let mut pending = first;
+                let mut all_emitted: Vec<u32> = Vec::new();
+                let mut root_abs: Option<usize> = None;
+                let mut child_abs: Option<usize> = None;
+                let mut leaf_abs: Option<usize> = None;
+                for _round in 0..12 {
+                    let p0 = eng.pos;
+                    let tree = df.draft_tree(&eng.w_buf, eng.emb, eng.out_w, pending, p0);
+                    eng.forward_batch_tree(&tree.toks, &tree.depth, &tree.mask, 2, true);
+                    let r_start = all_emitted.len();
+                    let mut commit_path = vec![0usize];
+                    let mut cur = 0usize;
+                    let next_pending = loop {
+                        let y = sample_logits(eng.logits_slot(cur), 0.6, 64, 0.95, 0.05, &mut rng_p);
+                        all_emitted.push(y);
+                        if let Some(&ch) = tree.children[cur].iter().find(|&&c| tree.toks[c] == y) {
+                            commit_path.push(ch);
+                            cur = ch;
+                        } else {
+                            break y;
+                        }
+                    };
+                    let r_len = all_emitted.len() - r_start;
+                    if root_abs.is_none() && !all_emitted[..r_start].contains(&all_emitted[r_start]) {
+                        root_abs = Some(r_start);
+                    }
+                    if r_len >= 3 && child_abs.is_none() {
+                        child_abs = ((r_start + 1)..(all_emitted.len() - 1)).find(|&idx| {
+                            !all_emitted[..idx].contains(&all_emitted[idx])
+                        });
+                    }
+                    if r_len >= 2 && leaf_abs.is_none() {
+                        let la = all_emitted.len() - 1;
+                        if !all_emitted[..la].contains(&all_emitted[la]) {
+                            leaf_abs = Some(la);
+                        }
+                    }
+                    if let (Some(ra), Some(ca), Some(la)) = (root_abs, child_abs, leaf_abs) {
+                        found_case = Some((cand_seed, first, all_emitted.clone(), ra, ca, la));
+                        break;
+                    }
+                    let cn = commit_path.len();
+                    eng.compact_tree_commit(p0, &commit_path);
+                    df.inject(&eng.tap_buf, p0, cn);
+                    pending = next_pending;
+                }
+                eng.restore_checkpoint(&e_ckpt_b);
+                df.restore_checkpoint(&d_ckpt_b);
+                if found_case.is_some() {
+                    break;
+                }
+            }
+            let (cand_seed, first, all_emitted, root_abs, child_abs, leaf_abs) =
+                found_case.expect("failed to find root/accepted-child/leaf-or-mismatch stop tokens");
+            for (label, target_idx) in [("root", root_abs), ("accepted_child", child_abs), ("leaf_or_mismatch", leaf_abs)] {
+                let stop_tok = all_emitted[target_idx];
+                let expected_emitted = target_idx + 1;
+                let mut sw = eng.init_swarm(2, 512);
+                let _ = eng.append_swarm_tokens(&mut sw, 0, &tail_b, &e_ckpt_b).expect("stop test append");
+                let mut rng_s = Rng::new(cand_seed);
+                let first_check = sample_logits(&l0, 0.6, 64, 0.95, 0.05, &mut rng_s);
+                assert_eq!(first_check, first);
+                let mut ref_rng_s = Rng::new(cand_seed);
+                let _ = sample_logits(&l0, 0.6, 64, 0.95, 0.05, &mut ref_rng_s);
+                for _ in 0..expected_emitted { let _ = ref_rng_s.next_f64(); }
+
+                let mut p = first;
+                let mut g = vec![first];
+                let mut committed = tail_b.clone();
+                let gs = run_b1_dflash_tail(
+                    eng, df, &mut sw, 0, &e_ckpt_b, &d_ckpt_b,
+                    &mut p, &mut g, Some(&mut committed),
+                    expected_emitted + 24, true, 0.6, 64, 0.95, 0.05, &[stop_tok], &mut rng_s,
+                );
+                assert_eq!(gs.finish_reason, Some("stop"), "{label} finish_reason");
+                assert_eq!(gs.b1_tail_tokens, expected_emitted, "{label} emitted count");
+                assert_eq!(&g[1..], &all_emitted[..expected_emitted], "{label} emitted sequence");
+                assert_eq!(*g.last().unwrap(), stop_tok, "{label} last tok");
+                assert_eq!(sw.worker_steps[0], tail_b.len() + expected_emitted, "{label} worker_steps");
+                assert_eq!(committed.len(), sw.worker_steps[0], "{label} committed len");
+                let mut expected_comm = tail_b.clone();
+                expected_comm.push(first);
+                expected_comm.extend_from_slice(&all_emitted[..target_idx]);
+                assert_eq!(committed, expected_comm, "{label} exact committed sequence (stop token must stay uncommitted!)");
+                assert_eq!(rng_s.next_f64().to_bits(), ref_rng_s.next_f64().to_bits(), "{label} stochastic RNG drift");
+            }
+            println!(
+                "  [12.3] terminal boundaries (budgets 0..17 + root@{root_abs}/child@{child_abs}/leaf@{leaf_abs} stops): PASS"
+            );
+        }
+    }
+
+    // (4) Session continuity (`[5, 2, 7] -> [7] -> [2, 7]` + incremental append + slot 5 recycle)
+    let d_sess = {
+        let pre: Vec<u32> = (0..300usize).map(|k| if k == 0 { 200000 } else { (800 + (k * 43) % 5000) as u32 }).collect();
+        let (e_ckpt, d_ckpt, _) = sync_both(eng, df, &pre);
+        let mut sw = eng.init_swarm(8, 1024);
+        let mut committed: Vec<Vec<u32>> = vec![Vec::new(); 8];
+        let t5: Vec<u32> = (0..18usize).map(|k| 2100 + k as u32).collect();
+        let t2: Vec<u32> = (0..35usize).map(|k| 2500 + k as u32).collect();
+        let t7: Vec<u32> = (0..27usize).map(|k| 2900 + k as u32).collect();
+        let _ = eng.append_swarm_tokens(&mut sw, 5, &t5, &e_ckpt).unwrap();
+        let _ = eng.append_swarm_tokens(&mut sw, 2, &t2, &e_ckpt).unwrap();
+        let l7 = eng.append_swarm_tokens(&mut sw, 7, &t7, &e_ckpt).unwrap();
+        committed[5].extend_from_slice(&t5);
+        committed[2].extend_from_slice(&t2);
+        committed[7].extend_from_slice(&t7);
+
+        // Multi-slot bare step on [5, 2, 7]
+        let step_in = [5001u32, 5002, argmax_vec(&l7)];
+        for (&sl, &tk) in [5usize, 2, 7].iter().zip(step_in.iter()) {
+            committed[sl].push(tk);
+        }
+        eng.forward_swarm_step_slots(&mut sw, &[5, 2, 7], &step_in, None);
+        let w7_first = argmax_vec(sw.logits_slot(2));
+
+        // Drop to solo [7] -> Gear-Shift!
+        let mut pending7 = w7_first;
+        let mut gen7 = vec![w7_first];
+        let mut rng7 = Rng::new(707);
+        let gs = run_b1_dflash_tail(
+            eng, df, &mut sw, 7, &e_ckpt, &d_ckpt,
+            &mut pending7, &mut gen7, Some(&mut committed[7]),
+            1 + 24, true, 0.0, 64, 0.95, 0.05, &[TOK_EOS, TOK_EOT], &mut rng7,
+        );
+        assert_eq!(gs.finish_reason, Some("length"));
+        assert_eq!(sw.worker_steps[7], committed[7].len());
+        assert_eq!(sw.worker_steps[2], committed[2].len());
+        assert_eq!(sw.worker_steps[5], committed[5].len());
+
+        // Incremental append to slot 7, then rejoin [2, 7], then recycle slot 5!
+        let delta7: Vec<u32> = vec![*gen7.last().unwrap(), 6100, 6101, 6102];
+        let _ = eng.append_swarm_tokens(&mut sw, 7, &delta7, &e_ckpt).unwrap();
+        committed[7].extend_from_slice(&delta7);
+        committed[2].push(6200);
+        committed[7].push(6201);
+        eng.forward_swarm_step_slots(&mut sw, &[2, 7], &[6200, 6201], None);
+        let l2_post = sw.logits_slot(0).to_vec();
+        let l7_post = sw.logits_slot(1).to_vec();
+
+        // Recycle slot 5
+        sw.worker_steps[5] = 0;
+        committed[5].clear();
+        let rec5: Vec<u32> = (0..12usize).map(|k| 7100 + k as u32).collect();
+        let _ = eng.append_swarm_tokens(&mut sw, 5, &rec5, &e_ckpt).unwrap();
+        committed[5].extend_from_slice(&rec5);
+        committed[5].push(7200);
+        eng.forward_swarm_step_slots(&mut sw, &[5], &[7200], None);
+        let l5_post = sw.logits_slot(0).to_vec();
+
+        let mut max_d = 0.0f32;
+        for (sl, got) in [(2usize, &l2_post), (7usize, &l7_post), (5usize, &l5_post)] {
+            assert_eq!(sw.worker_steps[sl], committed[sl].len());
+            eng.reset();
+            let mut full = pre.clone();
+            full.extend_from_slice(&committed[sl]);
+            eng.prefill(&full, 64);
+            let d = max_abs_diff(eng.logits(), got);
+            max_d = max_d.max(d);
+            assert_eq!(eng.argmax().0, argmax_vec(got), "selftest12 session slot {sl} argmax mismatch (diff={d})");
+        }
+        assert!(max_d < 5e-2, "selftest12 session parity diff too high: {max_d}");
+        println!("  [12.4] session continuity ([5,2,7]->[7]->[2,7]+recycle): PASS (diff={max_d:.5})");
+        max_d
+    };
+
+    // (5) Growth 8K->16K inside gear-shift + Injected OOM failures (pre-stage KV OOM AND mid-loop swarm OOM!)
+    {
+        // 5a & 5b: P=8100, init_tail=80 -> P+C=8180 <= 8192 (still at 8K cap!), P+C+16=8196 crosses 8K->16K!
+        let pre8k: Vec<u32> = (0..8100usize).map(|k| if k == 0 { 200000 } else { (900 + (k * 47) % 6000) as u32 }).collect();
+        let (e_ckpt, d_ckpt, _) = sync_both(eng, df, &pre8k);
+        assert_eq!(eng.global_kv_cap, 8192);
+        let mut sw = eng.init_swarm(2, 4096);
+        assert_eq!(sw.global_cap, 2048);
+        let init_tail: Vec<u32> = (0..80usize).map(|k| 3100 + k as u32).collect();
+        let l0 = eng.append_swarm_tokens(&mut sw, 0, &init_tail, &e_ckpt).unwrap();
+        assert_eq!(sw.worker_steps[0], 80);
+        assert_eq!(eng.global_kv_cap, 8192, "append stayed within 8K cap");
+
+        // 5a) Pre-stage KV OOM -> fallback cleanly with zero mutation and zero RNG draw!
+        let mut rng = Rng::new(888);
+        let first = sample_logits(&l0, 0.6, 64, 0.95, 0.05, &mut rng);
+        let mut ref_rng = Rng::new(888);
+        let _ = sample_logits(&l0, 0.6, 64, 0.95, 0.05, &mut ref_rng);
+
+        let mut pending = first;
+        let mut gen = vec![first];
+        let mut committed = init_tail.clone();
+        eng.fail_kv_grow = true;
+        let gs_fail0 = run_b1_dflash_tail(
+            eng, df, &mut sw, 0, &e_ckpt, &d_ckpt,
+            &mut pending, &mut gen, Some(&mut committed),
+            1 + 40, true, 0.6, 64, 0.95, 0.05, &[], &mut rng,
+        );
+        eng.fail_kv_grow = false;
+        assert_eq!(gs_fail0.finish_reason, None);
+        assert_eq!(gs_fail0.fallback_count, 1);
+        assert_eq!(gs_fail0.b1_tail_tokens, 0);
+        assert_eq!(sw.worker_steps[0], 80);
+        assert_eq!(committed.len(), 80);
+        assert_eq!(gen.len(), 1);
+        assert_eq!(pending, first);
+        assert_eq!(eng.pos, pre8k.len());
+        assert_eq!(df.injected_pos, pre8k.len());
+        assert_eq!(eng.global_kv_cap, 8192);
+        assert_eq!(rng.next_f64().to_bits(), ref_rng.next_f64().to_bits(), "pre-stage OOM RNG drift");
+
+        // 5b) Successful 8K -> 16K dynamic KV growth INSIDE gear-shift!
+        let mut rng_g = Rng::new(889);
+        let mut p_g = first;
+        let mut g_g = vec![first];
+        let mut c_g = init_tail.clone();
+        let gs_grow = run_b1_dflash_tail(
+            eng, df, &mut sw, 0, &e_ckpt, &d_ckpt,
+            &mut p_g, &mut g_g, Some(&mut c_g),
+            1 + 32, true, 0.6, 64, 0.95, 0.05, &[], &mut rng_g,
+        );
+        assert_eq!(gs_grow.finish_reason, Some("length"));
+        assert_eq!(gs_grow.b1_tail_tokens, 32);
+        assert_eq!(eng.global_kv_cap, 16384, "expected 8K->16K growth inside gear-shift");
+        assert_eq!(sw.worker_steps[0], 80 + 32);
+        assert_eq!(c_g.len(), 80 + 32);
+        assert_eq!(eng.pos, pre8k.len());
+        assert_eq!(df.injected_pos, pre8k.len());
+
+        // 5c) Mid-loop swarm OOM AFTER >= 1 successful rounds (max_tail=4096 > global_cap=2048!)
+        let pre_m: Vec<u32> = (0..300usize).map(|k| if k == 0 { 200000 } else { (1100 + (k * 31) % 5000) as u32 }).collect();
+        let (e_ckpt_m, d_ckpt_m, _) = sync_both(eng, df, &pre_m);
+        let mut sw_m = eng.init_swarm(2, 4096);
+        assert_eq!(sw_m.global_cap, 2048);
+        assert!(sw_m.max_tail > sw_m.global_cap);
+        let pad_m: Vec<u32> = (0..2028usize).map(|k| 3500 + (k % 300) as u32).collect();
+        let l_m = eng.append_swarm_tokens(&mut sw_m, 0, &pad_m, &e_ckpt_m).unwrap();
+        assert_eq!(sw_m.worker_steps[0], 2028);
+        assert_eq!(sw_m.global_cap, 2048);
+
+        let mut rng_b = Rng::new(999);
+        let first_m = sample_logits(&l_m, 0.6, 64, 0.95, 0.05, &mut rng_b);
+        let mut ref_rng_b = Rng::new(999);
+        let _ = sample_logits(&l_m, 0.6, 64, 0.95, 0.05, &mut ref_rng_b);
+
+        let mut p_b = first_m;
+        let mut g_b = vec![first_m];
+        let mut c_b = pad_m.clone();
+        eng.fail_swarm_grow = true;
+        let gs_mid = run_b1_dflash_tail(
+            eng, df, &mut sw_m, 0, &e_ckpt_m, &d_ckpt_m,
+            &mut p_b, &mut g_b, Some(&mut c_b),
+            1 + 40, true, 0.6, 64, 0.95, 0.05, &[], &mut rng_b,
+        );
+        eng.fail_swarm_grow = false;
+        assert_eq!(gs_mid.finish_reason, None, "expected mid-loop swarm OOM fallback");
+        assert_eq!(gs_mid.fallback_count, 1);
+        assert!(gs_mid.tree_rounds >= 1 && gs_mid.b1_tail_tokens >= 1, "expected >=1 successful round before OOM");
+        assert_eq!(sw_m.worker_steps[0], c_b.len());
+        assert_eq!(sw_m.worker_steps[0], 2028 + gs_mid.b1_tail_tokens);
+        assert_eq!(eng.pos, pre_m.len());
+        assert_eq!(df.injected_pos, pre_m.len());
+        for _ in 0..gs_mid.b1_tail_tokens { let _ = ref_rng_b.next_f64(); }
+        assert_eq!(rng_b.next_f64().to_bits(), ref_rng_b.next_f64().to_bits(), "mid-loop OOM RNG drift");
+
+        // Resume seamlessly in bare swarm after OOM clears and verify parity vs full prefill!
+        let next_st = sw_m.worker_steps[0];
+        assert!(eng.try_grow_swarm(&mut sw_m, next_st));
+        c_b.push(p_b);
+        eng.forward_swarm_step_slots(&mut sw_m, &[0], &[p_b], None);
+        let got_after_fb = sw_m.logits_slot(0).to_vec();
+        eng.reset();
+        let mut full = pre_m.clone();
+        full.extend_from_slice(&c_b);
+        eng.prefill(&full, 64);
+        let d_fb = max_abs_diff(eng.logits(), &got_after_fb);
+        assert_eq!(eng.argmax().0, argmax_vec(&got_after_fb), "post-OOM bare resume argmax mismatch (diff={d_fb})");
+        assert!(d_fb < 5e-2, "post-OOM bare resume diff too high: {d_fb}");
+        println!("  [12.5] 8K->16K growth + pre-stage & mid-loop OOM fallback: PASS (post_fb_diff={d_fb:.5})");
+    }
+
+    // (6) Long Export (2,600 newly committed tokens in ONE gear-shift > 2,560!) + SWA-evicting Cache Restoration
+    //     + Strict Tree Distribution Parity & Real Speedup Gate!
+    {
+        let tok = tokenizer::Tokenizer::load(&eng.gguf);
+        let prompt_txt = "Write a concise step-by-step derivation of the merge sort recurrence T(n) = 2T(n/2) + cn, then list 40 numbered prime numbers with brief one-line factor checks.";
+        let mut pre = vec![200000u32, TOK_START];
+        pre.extend(tok.encode("user", false));
+        pre.push(TOK_MSG);
+        pre.extend(tok.encode(prompt_txt, false));
+        pre.push(TOK_EOT);
+        pre.push(TOK_START);
+        pre.extend(tok.encode("assistant", false));
+        pre.push(TOK_MSG);
+        // Pad prefix past SWA_CAP (3000 tokens) so SWA eviction on >600 overwrite is genuine!
+        let mut pre3k = vec![200000u32];
+        while pre3k.len() + pre.len() < 3000 {
+            pre3k.push(1000 + ((pre3k.len() * 31) % 3000) as u32);
+        }
+        pre3k.extend_from_slice(&pre[1..]);
+        let (e_ckpt, d_ckpt, p_logits) = sync_both(eng, df, &pre3k);
+        let first = argmax_vec(&p_logits);
+
+        // 6a) Speedup & greedy parity benchmark on a POPULATED private tail (`start_step = 256` -> exercises
+        //     real stage-in blit + cold `df.reset(); df.skip_prefill(P+C)` draft recovery, matching live stragglers!)
+        let mut sw_bare = eng.init_swarm(2, 3000);
+        let mut init_priv: Vec<u32> = Vec::with_capacity(256);
+        let mut cur_init = first;
+        for _ in 0..256 {
+            init_priv.push(cur_init);
+            eng.forward_swarm_step_slots(&mut sw_bare, &[0], &[cur_init], None);
+            cur_init = argmax_vec(sw_bare.logits_slot(0));
+        }
+        let straggler_first = cur_init;
+        let mut bare_toks = vec![straggler_first];
+        let mut cur_b = straggler_first;
+        let t_bare = Instant::now();
+        for _ in 0..128 {
+            eng.forward_swarm_step_slots(&mut sw_bare, &[0], &[cur_b], None);
+            cur_b = argmax_vec(sw_bare.logits_slot(0));
+            bare_toks.push(cur_b);
+        }
+        let bare_tps = 128.0 / t_bare.elapsed().as_secs_f64();
+
+        let mut sw_gs = eng.init_swarm(2, 3000);
+        let l_init_gs = eng.append_swarm_tokens(&mut sw_gs, 0, &init_priv, &e_ckpt).unwrap();
+        assert_eq!(sw_gs.worker_steps[0], 256);
+        let gs_first = argmax_vec(&l_init_gs);
+        let mut p_gs = gs_first;
+        let mut gs_toks = vec![gs_first];
+        let mut gs_comm: Vec<u32> = init_priv.clone();
+        let mut rng_s = Rng::new(42);
+        let t_gs = Instant::now();
+        let gs128 = run_b1_dflash_tail(
+            eng, df, &mut sw_gs, 0, &e_ckpt, &d_ckpt,
+            &mut p_gs, &mut gs_toks, Some(&mut gs_comm),
+            1 + 128, true, 0.0, 64, 0.95, 0.05, &[], &mut rng_s,
+        );
+        let gs_tps = gs128.b1_tail_tokens as f64 / t_gs.elapsed().as_secs_f64();
+        let greedy_matches = bare_toks.iter().zip(gs_toks.iter()).filter(|(a, b)| a == b).count();
+        assert_eq!(gs128.lenient_hits, 0);
+        assert!(
+            gs_tps > bare_tps * 1.5,
+            "Simplicity gate failed on populated tail (C=256): strict gear-shift {gs_tps:.1} t/s <= 1.5x bare {bare_tps:.1} t/s"
+        );
+
+        // 6b) Direct speculative tree verification logit & filtered distribution parity on identical history!
+        let (d_tree_logit, tv_diff) = {
+            assert!(eng.stage_swarm_slot_in(&sw_gs, 0, &e_ckpt, df.block_size));
+            df.reset();
+            df.skip_prefill(eng.pos);
+            let tree = df.draft_tree(&eng.w_buf, eng.emb, eng.out_w, p_gs, eng.pos);
+            eng.forward_batch_tree(&tree.toks, &tree.depth, &tree.mask, 2, true);
+            // Capture tree logits at root (depth 0) AND first child (depth 1, if any)!
+            let l_root_tree = eng.logits_slot(0).to_vec();
+            let ch_opt = tree.children[0].first().copied();
+            let l_child_tree = ch_opt.map(|c| (tree.toks[c], eng.logits_slot(c).to_vec()));
+            eng.restore_checkpoint(&e_ckpt);
+            df.restore_checkpoint(&d_ckpt);
+
+            let mut max_ld = 0.0f32;
+            let mut max_tv = 0.0f32;
+            let mut compare = |hist: &[u32], got_l: &[f32], tag: &str| {
+                eng.reset();
+                eng.prefill(hist, 64);
+                let ref_l = eng.logits().to_vec();
+                let ld = max_abs_diff(&ref_l, got_l);
+                assert_eq!(argmax_vec(&ref_l), argmax_vec(got_l), "tree {tag} argmax mismatch (diff={ld})");
+                assert!(ld < 5e-2, "tree {tag} logit diff too high: {ld}");
+                let p_ref = target_dist(&ref_l, 0.6, 64, 0.95, 0.05);
+                let p_got = target_dist(got_l, 0.6, 64, 0.95, 0.05);
+                let mut tv = 0.0f32;
+                for &(tid, pv) in &p_ref {
+                    let gv = p_got.iter().find(|&&(t, _)| t == tid).map_or(0.0, |&(_, v)| v);
+                    tv += (pv - gv).abs();
+                }
+                for &(tid, gv) in &p_got {
+                    if !p_ref.iter().any(|&(t, _)| t == tid) { tv += gv; }
+                }
+                tv *= 0.5;
+                assert!(tv < 2e-2, "tree {tag} filtered distribution TV diff too high: {tv}");
+                max_ld = max_ld.max(ld);
+                max_tv = max_tv.max(tv);
+            };
+            let mut h0 = pre3k.clone();
+            h0.extend_from_slice(&gs_comm);
+            h0.push(p_gs);
+            compare(&h0, &l_root_tree, "root");
+            if let Some((ch_tok, l_ch)) = l_child_tree {
+                h0.push(ch_tok);
+                compare(&h0, &l_ch, "child");
+            }
+            (max_ld, max_tv)
+        };
+
+        // 6c) Long single-operation export (> 2,560 NEWLY committed tokens from start_step=0!) + SWA-evicting cache restoration!
+        let (e_ckpt3, d_ckpt3, _) = sync_both(eng, df, &pre3k);
+        let mut sw_long = eng.init_swarm(2, 4096);
+        let mut p_long = first;
+        let mut g_long = vec![first];
+        let mut c_long: Vec<u32> = Vec::new();
+        let mut rng_long = Rng::new(314);
+        let gs_long = run_b1_dflash_tail(
+            eng, df, &mut sw_long, 0, &e_ckpt3, &d_ckpt3,
+            &mut p_long, &mut g_long, Some(&mut c_long),
+            1 + 2600, true, 0.0, 64, 0.95, 0.05, &[], &mut rng_long,
+        );
+        assert_eq!(gs_long.finish_reason, Some("length"));
+        assert_eq!(gs_long.b1_tail_tokens, 2600);
+        assert_eq!(sw_long.worker_steps[0], 2600);
+        assert_eq!(c_long.len(), 2600);
+        assert_eq!(eng.pos, pre3k.len());
+        assert_eq!(df.injected_pos, pre3k.len());
+
+        // Probe long-exported swarm BEFORE any divergent-prefix mutation of shared prefix KV!
+        // First stage exported 2600 KV directly into eng and evaluate p_long (pure export+stage-in roundtrip!),
+        // then step sw_long directly with p_long and verify roundtrip parity!
+        assert!(eng.stage_swarm_slot_in(&sw_long, 0, &e_ckpt3, 1));
+        eng.forward_token(p_long, true);
+        let l_long_stage = eng.logits().to_vec();
+        eng.restore_checkpoint(&e_ckpt3);
+        eng.forward_swarm_step_slots(&mut sw_long, &[0], &[p_long], None);
+        let l_long_post = sw_long.logits_slot(0).to_vec();
+        let d_long_rt = max_abs_diff(&l_long_stage, &l_long_post);
+        assert_eq!(argmax_vec(&l_long_stage), argmax_vec(&l_long_post), "long export 2600 roundtrip argmax mismatch");
+        assert!(d_long_rt < 2e-2, "long export 2600 stage-in/swarm roundtrip diff too high: {d_long_rt}");
+        c_long.push(p_long);
+
+        // Verify restored checkpoints (after 2,600 > 512 SWA-evicting overwrite!) on identical & divergent prefix!
+        let tree_ident = df.draft_tree(&eng.w_buf, eng.emb, eng.out_w, 5555, pre3k.len());
+        eng.forward_token(5555, true);
+        let l_ident = eng.logits().to_vec();
+
+        eng.restore_checkpoint(&e_ckpt3);
+        df.restore_checkpoint(&d_ckpt3);
+        let div_pos = pre3k.len() - 20;
+        eng.rewind(div_pos);
+        df.rewind(div_pos);
+        eng.forward_token(6666, true);
+        let l_div = eng.logits().to_vec();
+
+        // Clean from-scratch replays (verify exact argmax + tight FP16 logit & TV parity at 5,600 ctx + rt=0.004!)
+        eng.reset();
+        eng.prefill(&pre3k, 64);
+        eng.prefill(&c_long[..c_long.len() - 1], 64);
+        eng.forward_token(p_long, true);
+        let l_long_ref = eng.logits().to_vec();
+        let d_long = max_abs_diff(&l_long_ref, &l_long_post);
+        assert_eq!(argmax_vec(&l_long_ref), argmax_vec(&l_long_post), "long export 2600 argmax mismatch (diff={d_long})");
+        assert!(d_long < 1e-1, "long export 2600 diff too high: {d_long} (rt={d_long_rt})");
+        let p_lref = target_dist(&l_long_ref, 0.6, 64, 0.95, 0.05);
+        let p_lgot = target_dist(&l_long_post, 0.6, 64, 0.95, 0.05);
+        let mut tv_long = 0.0f32;
+        for &(tid, pv) in &p_lref {
+            let gv = p_lgot.iter().find(|&&(t, _)| t == tid).map_or(0.0, |&(_, v)| v);
+            tv_long += (pv - gv).abs();
+        }
+        for &(tid, gv) in &p_lgot {
+            if !p_lref.iter().any(|&(t, _)| t == tid) { tv_long += gv; }
+        }
+        tv_long *= 0.5;
+        assert!(tv_long < 2e-2, "long export 2600 TV diff too high: {tv_long}");
+
+        let (_, _, _) = sync_both(eng, df, &pre3k);
+        let tree_clean = df.draft_tree(&eng.w_buf, eng.emb, eng.out_w, 5555, pre3k.len());
+        eng.forward_token(5555, true);
+        let d_ident = max_abs_diff(eng.logits(), &l_ident);
+        assert_eq!(eng.argmax().0, argmax_vec(&l_ident), "restored identical-prefix argmax mismatch");
+        assert_eq!(tree_ident.toks, tree_clean.toks, "restored DFlash2 checkpoint draft mismatch!");
+        assert!(d_ident < 1e-4, "restored identical-prefix diff too high: {d_ident}");
+
+        eng.reset();
+        eng.prefill(&pre3k[..div_pos], 64);
+        eng.forward_token(6666, true);
+        let d_div = max_abs_diff(eng.logits(), &l_div);
+        assert_eq!(eng.argmax().0, argmax_vec(&l_div), "restored divergent-prefix argmax mismatch");
+        assert!(d_div < 1e-4, "restored divergent-prefix diff too high: {d_div}");
+
+        let long_tps = gs_long.b1_tail_tokens as f64 / ((gs_long.gear_shift_ms + gs_long.export_ms).max(1.0) / 1000.0);
+        let _ = long_tps;
+        println!(
+            "[PASS] 12. Dynamic B=1 DFlash-2 Gear-Shift: swa_wrap={d_swa_wrap:.5}, sess={d_sess:.5}, long2600={d_long:.5}, ckpt={d_ident:.6}/{d_div:.6}, tree_d={d_tree_logit:.5}, tv={tv_diff:.4}, greedy={greedy_matches}/{}, speed={gs_tps:.1} vs bare {bare_tps:.1} t/s ({:.2}x, mean_acc={:.2}, lenient=0)",
+            bare_toks.len(),
+            gs_tps / bare_tps.max(1e-6),
+            gs128.total_acc as f64 / gs128.tree_rounds.max(1) as f64
+        );
+    }
 }
 
 fn run_long_bench(eng: &mut MuseEngine) {

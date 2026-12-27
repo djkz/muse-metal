@@ -181,6 +181,9 @@ pub struct DraftCheckpoint {
 }
 
 impl DraftCheckpoint {
+    pub fn is_valid(&self) -> bool {
+        self.kv_buf.is_some() && self.injected_pos > 0
+    }
     pub fn clear(&mut self) {
         self.injected_pos = 0;
         self.max_written_pos = 0;

@@ -292,9 +292,11 @@ pub struct MuseEngine {
     pub global_kv_cap: usize,
     pub kv_bytes: usize,
     pub pos: usize,
-    max_written_pos: usize,
+    pub max_written_pos: usize,
     valid_logits: usize,
     valid_taps: usize,
+    pub(crate) fail_kv_grow: bool,
+    pub(crate) fail_swarm_grow: bool,
     rms_eps: f32,
     post_norm_eps: f32,
     rope_theta: f32,
@@ -428,7 +430,7 @@ impl MuseEngine {
 
         let n_global = layers.iter().filter(|l| !l.is_swa).count();
         eprintln!(
-            "[muse-metal v6.4] loaded {} ({:.2} GiB mmap, {} layers: {} SWA-{}(cap={}) + {} Global NoPE, KV {:.2} GiB @ cap={} / max_ctx={}, GPU alloc={:.2}/{:.2} GiB) in {:.1}ms",
+            "[muse-metal v6.5] loaded {} ({:.2} GiB mmap, {} layers: {} SWA-{}(cap={}) + {} Global NoPE, KV {:.2} GiB @ cap={} / max_ctx={}, GPU alloc={:.2}/{:.2} GiB) in {:.1}ms",
             path,
             gguf.file_len as f64 / (1024.0 * 1024.0 * 1024.0),
             n_layer,
@@ -453,6 +455,7 @@ impl MuseEngine {
             p_qk_rope_swarm, p_sdpa_swarm, p_sdpa_swarm_tail_splitk, p_sdpa_swarm_reduce,
             layers, emb, out_w, out_norm_off, n_vocab, max_ctx, global_kv_cap, kv_bytes, pos: 0,
             max_written_pos: 0, valid_logits: 0, valid_taps: 0,
+            fail_kv_grow: false, fail_swarm_grow: false,
             rms_eps, post_norm_eps, rope_theta, logit_scale, softcap,
         })
     }
@@ -539,6 +542,9 @@ impl MuseEngine {
         }
         if needed_tokens <= self.global_kv_cap {
             return true;
+        }
+        if self.fail_kv_grow {
+            return false;
         }
         let new_cap = Self::next_global_kv_cap(needed_tokens, self.max_ctx);
         self.try_resize_kv(new_cap)
@@ -1083,7 +1089,7 @@ impl MuseEngine {
     /// returns `false` if Metal working-set / `MTLBuffer` limit is hit.
     pub fn try_grow_swarm(&self, swarm: &mut SwarmState, needed_step: usize) -> bool {
         if needed_step < swarm.global_cap { return true; }
-        if swarm.global_cap >= swarm.max_tail { return false; }
+        if swarm.global_cap >= swarm.max_tail || self.fail_swarm_grow { return false; }
         let req = needed_step + 1;
         let grown = if req <= 16_384 && swarm.global_cap < 16_384 {
             (swarm.global_cap * 2).min(16_384).max(req)
@@ -1126,50 +1132,35 @@ impl MuseEngine {
         true
     }
 
-    /// Chunked `M <= 64` Metal 4 TensorOps append for one worker's private tokens into `SWARM_KV[slot, cur..cur+len)`.
-    /// Works for BOTH initial suffix (`cur == 0`) AND resumable multi-turn tool-result appends (`cur > 0`),
-    /// preserving `[0..prefix_len)` and restoring `base_ckpt` afterward so `self.kv_buf` stays clean!
-    pub fn append_swarm_tokens(
+    /// Stage one swarm slot's private KV `[0..worker_steps[slot])` into `self.kv_buf[prefix_len .. prefix_len + cur_step)`.
+    /// Ensures `self.kv_buf` holds `prefix_len + cur_step + min_extra_cap` and starts from clean `base_ckpt` `[0..prefix_len)`.
+    pub fn stage_swarm_slot_in(
         &mut self,
-        swarm: &mut SwarmState,
+        swarm: &SwarmState,
         slot: usize,
-        tokens: &[u32],
         base_ckpt: &MusePromptCheckpoint,
-    ) -> Option<Vec<f32>> {
-        if slot >= swarm.max_workers || tokens.is_empty() || !base_ckpt.is_valid() || base_ckpt.pos != swarm.prefix_len {
-            return None;
+        min_extra_cap: usize,
+    ) -> bool {
+        if slot >= swarm.max_workers || !base_ckpt.is_valid() || base_ckpt.pos != swarm.prefix_len {
+            return false;
         }
         let p_len = swarm.prefix_len;
         let cur_step = swarm.worker_steps[slot];
-        let len = tokens.len();
-        let new_step = cur_step.checked_add(len)?;
-        if new_step > swarm.max_tail || p_len.checked_add(new_step)? > self.max_ctx {
-            return None;
+        let Some(end_pos) = p_len.checked_add(cur_step) else { return false; };
+        let Some(needed) = end_pos.checked_add(min_extra_cap) else { return false; };
+        if needed > self.max_ctx || !self.try_grow_kv(needed) {
+            return false;
         }
-        for &tok in tokens {
-            if (tok as usize) >= self.n_vocab {
-                return None;
-            }
-        }
-        if !self.try_grow_kv(p_len + new_step) {
-            return None;
-        }
-        if new_step > swarm.global_cap && !self.try_grow_swarm(swarm, new_step - 1) {
-            return None;
-        }
-
         // Always start from clean prefix checkpoint `[0..p_len)` so SWA ring & +64 mirror are exact.
         if self.pos != p_len || self.max_written_pos != p_len {
             if self.pos >= base_ckpt.pos {
                 self.restore_checkpoint(base_ckpt);
             } else {
-                return None;
+                return false;
             }
         }
-
-        let tok_bytes = KV_DIM * 2;
         if cur_step > 0 {
-            // Stage slot's existing private KV `[0..cur_step)` into `self.kv_buf[p_len .. p_len + cur_step)`.
+            let tok_bytes = KV_DIM * 2;
             let mut in_copies = Vec::with_capacity(self.layers.len() * 4);
             for (il, l) in self.layers.iter().enumerate() {
                 let lt = swarm.layer_tail[il];
@@ -1207,16 +1198,40 @@ impl MuseEngine {
                 }
             }
             self.gpu.blit_copies(&in_copies, "swarm_stage_in");
-            self.pos = p_len + cur_step;
-            self.max_written_pos = p_len + cur_step;
+            self.pos = end_pos;
+            self.max_written_pos = end_pos;
             self.valid_logits = 0;
             self.valid_taps = 0;
         }
+        true
+    }
 
-        self.prefill(tokens, MAX_BATCH);
-        let logits = self.logits().to_vec();
-
-        // Blit newly produced KV `[p_len + cur_step .. p_len + new_step)` back into `swarm.kv_buf[slot]`.
+    /// Export newly committed private KV `[p_len + from_step .. p_len + to_step)` from `self.kv_buf`
+    /// into `swarm.kv_buf[slot]` and advance `swarm.worker_steps[slot] = to_step`.
+    /// Caller must ensure `to_step <= swarm.global_cap`, `to_step <= swarm.max_tail`, and `self.pos >= p_len + to_step`.
+    pub fn export_swarm_slot_out(
+        &self,
+        swarm: &mut SwarmState,
+        slot: usize,
+        from_step: usize,
+        to_step: usize,
+    ) {
+        assert!(slot < swarm.max_workers, "export_swarm_slot_out slot {slot} >= {}", swarm.max_workers);
+        assert!(from_step <= to_step, "export_swarm_slot_out from_step {from_step} > to_step {to_step}");
+        assert!(
+            to_step <= swarm.global_cap && to_step <= swarm.max_tail,
+            "export_swarm_slot_out to_step {to_step} > cap/max ({}/{})",
+            swarm.global_cap,
+            swarm.max_tail
+        );
+        let p_len = swarm.prefix_len;
+        assert!(self.pos >= p_len + to_step, "export_swarm_slot_out eng.pos {} < {}", self.pos, p_len + to_step);
+        if to_step == from_step {
+            swarm.worker_steps[slot] = to_step;
+            return;
+        }
+        let len = to_step - from_step;
+        let tok_bytes = KV_DIM * 2;
         let mut copies = Vec::with_capacity(self.layers.len() * 4);
         for (il, l) in self.layers.iter().enumerate() {
             let lt = swarm.layer_tail[il];
@@ -1230,16 +1245,16 @@ impl MuseEngine {
 
             if !l.is_swa {
                 let sz = len * tok_bytes;
-                copies.push((&self.kv_buf, eng_k_base + (p_len + cur_step) * tok_bytes, &swarm.kv_buf, sw_k_base + cur_step * tok_bytes, sz));
-                copies.push((&self.kv_buf, eng_v_base + (p_len + cur_step) * tok_bytes, &swarm.kv_buf, sw_v_base + cur_step * tok_bytes, sz));
+                copies.push((&self.kv_buf, eng_k_base + (p_len + from_step) * tok_bytes, &swarm.kv_buf, sw_k_base + from_step * tok_bytes, sz));
+                copies.push((&self.kv_buf, eng_v_base + (p_len + from_step) * tok_bytes, &swarm.kv_buf, sw_v_base + from_step * tok_bytes, sz));
             } else {
                 let kv_cap = l.kv_cap as usize;
                 let keep = len.min(SWA);
-                let mut t = new_step - keep;
-                while t < new_step {
+                let mut t = to_step - keep;
+                while t < to_step {
                     let src_r = (p_len + t) % kv_cap;
                     let dst_r = t % lt;
-                    let run = (new_step - t).min(kv_cap - src_r).min(lt - dst_r);
+                    let run = (to_step - t).min(kv_cap - src_r).min(lt - dst_r);
                     let sz = run * tok_bytes;
                     copies.push((&self.kv_buf, eng_k_base + src_r * tok_bytes, &swarm.kv_buf, sw_k_base + dst_r * tok_bytes, sz));
                     copies.push((&self.kv_buf, eng_v_base + src_r * tok_bytes, &swarm.kv_buf, sw_v_base + dst_r * tok_bytes, sz));
@@ -1255,7 +1270,43 @@ impl MuseEngine {
             }
         }
         self.gpu.blit_copies(&copies, "swarm_copy_append");
-        swarm.worker_steps[slot] = new_step;
+        swarm.worker_steps[slot] = to_step;
+    }
+
+    /// Chunked `M <= 64` Metal 4 TensorOps append for one worker's private tokens into `SWARM_KV[slot, cur..cur+len)`.
+    /// Works for BOTH initial suffix (`cur == 0`) AND resumable multi-turn tool-result appends (`cur > 0`),
+    /// preserving `[0..prefix_len)` and restoring `base_ckpt` afterward so `self.kv_buf` stays clean!
+    pub fn append_swarm_tokens(
+        &mut self,
+        swarm: &mut SwarmState,
+        slot: usize,
+        tokens: &[u32],
+        base_ckpt: &MusePromptCheckpoint,
+    ) -> Option<Vec<f32>> {
+        if slot >= swarm.max_workers || tokens.is_empty() || !base_ckpt.is_valid() || base_ckpt.pos != swarm.prefix_len {
+            return None;
+        }
+        let p_len = swarm.prefix_len;
+        let cur_step = swarm.worker_steps[slot];
+        let len = tokens.len();
+        let new_step = cur_step.checked_add(len)?;
+        if new_step > swarm.max_tail || p_len.checked_add(new_step)? > self.max_ctx {
+            return None;
+        }
+        for &tok in tokens {
+            if (tok as usize) >= self.n_vocab {
+                return None;
+            }
+        }
+        if new_step > swarm.global_cap && !self.try_grow_swarm(swarm, new_step - 1) {
+            return None;
+        }
+        if !self.stage_swarm_slot_in(swarm, slot, base_ckpt, len) {
+            return None;
+        }
+        self.prefill(tokens, MAX_BATCH);
+        let logits = self.logits().to_vec();
+        self.export_swarm_slot_out(swarm, slot, cur_step, new_step);
         self.restore_checkpoint(base_ckpt);
         Some(logits)
     }
