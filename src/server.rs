@@ -13,7 +13,7 @@
 //!   POST /kv/load           -> {"name":"..."} (requires --kv-dir)
 //!   POST /kv/info           -> {"name":"..."} (requires --kv-dir)
 
-use crate::dflash2::{DFlash2, DraftCheckpoint};
+use crate::dflash2::{DFlash2, DraftCheckpoint, DraftSwarmPool};
 use crate::engine::{self, MuseEngine, MusePromptCheckpoint};
 use crate::kv_snap;
 use crate::tokenizer::Tokenizer;
@@ -588,8 +588,182 @@ pub(crate) struct ActiveSession {
     prefix_logits: Vec<f32>,
     base_ckpt: MusePromptCheckpoint,
     df_base_ckpt: DraftCheckpoint,
+    draft_pool: Option<DraftSwarmPool>,
     swarm: crate::engine::SwarmState,
     slots: Vec<SessionSlotState>,
+}
+
+/// Default per-worker speculative tree size `K` for `B = active_len` (`2..=4`, `B * K <= 64`).
+/// `B = 2` uses `K = 8` (`M = 16` target + `14`-row `NRB=16` draft head); `B = 3, 4` use full `K = 16`.
+pub(crate) fn default_multi_tree_k(active_len: usize, block_size: usize) -> usize {
+    let desired = match active_len {
+        2 => 8,
+        3 | 4 => 16,
+        _ => 1,
+    };
+    desired.min(block_size).min(engine::MAX_BATCH / active_len.max(1))
+}
+
+pub(crate) struct MultiTreeWorkerOut {
+    pub emitted: Vec<u32>,
+    pub committed: Vec<u32>,
+    pub next_pending: Option<u32>,
+    pub finish_reason: Option<&'static str>,
+}
+
+pub(crate) enum MultiTreeRoundOut {
+    Fallback,
+    Done {
+        #[allow(dead_code)]
+        eff_k: usize,
+        total_emitted: usize,
+        workers: Vec<MultiTreeWorkerOut>,
+    },
+}
+
+/// Execute ONE batched multi-tree speculative round across `2 <= active_slots.len() <= 4` workers!
+/// Enforces every Astra P0 invariant:
+/// - Preflights swarm KV growth BEFORE drafting or consuming any RNG (clean `Fallback` on OOM or tight ctx)
+/// - Exact target distribution (`lenient = 0`) via caller's per-worker `sample_worker` closure
+/// - Immediate stop / `rem_gen` / `max_tail` termination with ZERO surplus RNG draws
+/// - Single-dispatch ragged `SPEC_KV -> SWARM_KV` commit (+64 SWA mirror) + single batched DFlash-2 tap inject!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_multi_tree_round<F>(
+    eng: &mut MuseEngine,
+    df: &DFlash2,
+    pool: &mut DraftSwarmPool,
+    swarm: &mut crate::engine::SwarmState,
+    base_df_ckpt: Option<&DraftCheckpoint>,
+    active_slots: &[u32],
+    anchors: &[u32],
+    rem_gens: &[usize],
+    export_to_swarm: bool,
+    override_tree_k: Option<usize>,
+    stop_tokens: &[u32],
+    mut sample_worker: F,
+) -> MultiTreeRoundOut
+where
+    F: FnMut(usize, &[f32]) -> u32,
+{
+    let nw = active_slots.len();
+    if !(2..=4).contains(&nw) || nw > pool.max_slots || anchors.len() != nw || rem_gens.len() != nw {
+        return MultiTreeRoundOut::Fallback;
+    }
+    let desired_k = override_tree_k
+        .unwrap_or_else(|| default_multi_tree_k(nw, df.block_size))
+        .min(df.block_size)
+        .min(engine::MAX_BATCH / nw);
+    let min_rem_cap = active_slots
+        .iter()
+        .map(|&s| {
+            let st = swarm.worker_steps[s as usize];
+            swarm
+                .max_tail
+                .saturating_sub(st)
+                .min(eng.max_ctx.saturating_sub(swarm.prefix_len + st))
+        })
+        .min()
+        .unwrap_or(0);
+    let eff_k = desired_k.min(min_rem_cap);
+    if eff_k < 2 {
+        return MultiTreeRoundOut::Fallback;
+    }
+
+    // Atomic KV preflight BEFORE drafting or touching any RNG!
+    let max_needed_step = active_slots
+        .iter()
+        .map(|&s| swarm.worker_steps[s as usize] + eff_k - 1)
+        .max()
+        .unwrap_or(0);
+    if max_needed_step >= swarm.global_cap && !eng.try_grow_swarm(swarm, max_needed_step) {
+        let _ = eng.try_shrink_kv_to(swarm.prefix_len);
+        if !eng.try_grow_swarm(swarm, max_needed_step) {
+            return MultiTreeRoundOut::Fallback;
+        }
+    }
+
+    let lanes = df.acquire_swarm_lanes(pool, active_slots, swarm.prefix_len, &swarm.worker_steps, base_df_ckpt);
+    let trees = df.draft_trees_batch(pool, &eng.w_buf, eng.emb, eng.out_w, &lanes, anchors, eff_k);
+    eng.forward_swarm_tree_verify(swarm, &pool.verify_logits_buf, active_slots, &trees, eff_k, None);
+
+    let mut workers_out: Vec<MultiTreeWorkerOut> = Vec::with_capacity(nw);
+    let mut commit_src_rows: Vec<u32> = Vec::with_capacity(nw * eff_k);
+    let mut commit_dst_slots: Vec<u32> = Vec::with_capacity(nw * eff_k);
+    let mut commit_dst_steps: Vec<u32> = Vec::with_capacity(nw * eff_k);
+    let mut commit_lanes: Vec<u32> = Vec::with_capacity(nw * eff_k);
+    let mut commit_abs_pos: Vec<u32> = Vec::with_capacity(nw * eff_k);
+    let mut total_emitted = 0usize;
+
+    for wi in 0..nw {
+        let slot = active_slots[wi];
+        let su = slot as usize;
+        let lane = lanes[wi];
+        let step0 = swarm.worker_steps[su];
+        let max_emit = rem_gens[wi];
+
+        let mut local_path: Vec<usize> = Vec::with_capacity(eff_k);
+        let mut emitted: Vec<u32> = Vec::with_capacity(eff_k);
+        local_path.push(0);
+        let mut cur = 0usize;
+        let mut terminal: Option<&'static str> = None;
+        let mut next_pending: Option<u32> = None;
+
+        loop {
+            let logits = pool.verify_logits_row(wi * eff_k + cur);
+            let y = sample_worker(wi, logits);
+            emitted.push(y);
+            if stop_tokens.contains(&y) {
+                terminal = Some("stop");
+                break;
+            }
+            if emitted.len() >= max_emit || step0 + local_path.len() >= swarm.max_tail {
+                terminal = Some("length");
+                break;
+            }
+            if let Some(&ch) = trees[wi].children[cur].iter().find(|&&c| trees[wi].toks[c] == y) {
+                local_path.push(ch);
+                cur = ch;
+            } else {
+                next_pending = Some(y);
+                break;
+            }
+        }
+
+        total_emitted += emitted.len();
+        let mut committed: Vec<u32> = Vec::new();
+        if terminal.is_none() || export_to_swarm {
+            committed.reserve(local_path.len());
+            for (ci, &ni) in local_path.iter().enumerate() {
+                let st = step0 + ci;
+                commit_src_rows.push((wi * eff_k + ni) as u32);
+                commit_dst_slots.push(slot);
+                commit_dst_steps.push(st as u32);
+                commit_lanes.push(lane);
+                commit_abs_pos.push((swarm.prefix_len + st) as u32);
+                committed.push(trees[wi].toks[ni]);
+            }
+        } else {
+            pool.invalidate_slot(su);
+        }
+
+        workers_out.push(MultiTreeWorkerOut {
+            emitted,
+            committed,
+            next_pending,
+            finish_reason: terminal,
+        });
+    }
+
+    if !commit_src_rows.is_empty() {
+        eng.commit_swarm_tree_kv(swarm, &commit_src_rows, &commit_dst_slots, &commit_dst_steps);
+        df.inject_swarm_batch(pool, &eng.tap_buf, &commit_lanes, &commit_abs_pos);
+    }
+
+    MultiTreeRoundOut::Done {
+        eff_k,
+        total_emitted,
+        workers: workers_out,
+    }
 }
 
 #[derive(Default, Debug, Clone)]
@@ -1860,20 +2034,68 @@ pub(crate) fn handle_swarm_generate(
         };
 
     // Chunked M <= 64 Metal 4 TensorOps prefill for all non-empty per-worker suffixes
+    // (When 2 <= n_workers <= 4 and draft is active, also keep DFlash-2 draft lanes 100% warm across suffixes!)
     let t_suf = Instant::now();
     let has_nonempty_suffix = (0..n_workers).any(|w| worker_max_gen[w] > 0 && !suffixes[w].is_empty());
     if has_nonempty_suffix && active_prefix_ckpt.is_none() {
         return (500, r#"{"error":"prefix checkpoint buffer unavailable for suffix prefill"}"#.to_string());
     }
+    let mut pre_draft_pool: Option<DraftSwarmPool> = if has_nonempty_suffix && (2..=4).contains(&n_workers) {
+        df.as_ref().and_then(|d| {
+            let valid_df = active_prefix_ckpt
+                .map(|(_, df_c)| df_c.is_valid() && df_c.injected_pos == prefix.len())
+                .unwrap_or(false);
+            if valid_df { d.try_init_swarm_pool(n_workers) } else { None }
+        })
+    } else {
+        None
+    };
     let mut any_suffix = false;
     let mut first_logits: Vec<Option<Vec<f32>>> = vec![None; n_workers];
     for w in 0..n_workers {
         if worker_max_gen[w] == 0 || suffixes[w].is_empty() {
             continue;
         }
-        let base_eng_ckpt = active_prefix_ckpt.unwrap().0;
+        let (base_eng_ckpt, base_df_ckpt) = active_prefix_ckpt.unwrap();
         any_suffix = true;
-        match eng.prefill_swarm_suffix(&mut swarm, w, &suffixes[w], base_eng_ckpt) {
+        let res = if let (Some(d), Some(pool)) = (df.as_ref(), pre_draft_pool.as_mut()) {
+            let total_end = prefix.len() + suffixes[w].len();
+            let inj_start = total_end.saturating_sub(d.swa_cap);
+            let mut seeded_lane = false;
+            let mut chunk_lanes = [w as u32; engine::MAX_BATCH];
+            let mut chunk_pos = [0u32; engine::MAX_BATCH];
+            let mut cb = |tap_buf: &crate::metal::Buf, p0: usize, cnt: usize| {
+                if !seeded_lane {
+                    pool.lane_owner[w] = Some(w);
+                    d.seed_swarm_slot(pool, w, prefix.len(), Some(base_df_ckpt));
+                    seeded_lane = true;
+                }
+                if p0 + cnt > inj_start {
+                    for k in 0..cnt {
+                        chunk_lanes[k] = w as u32;
+                        chunk_pos[k] = (p0 + k) as u32;
+                    }
+                    d.inject_swarm_batch(pool, tap_buf, &chunk_lanes[..cnt], &chunk_pos[..cnt]);
+                } else {
+                    let p_end = p0 + cnt;
+                    pool.injected_pos[w] = p_end;
+                    pool.max_written_pos[w] = pool.max_written_pos[w].max(p_end);
+                    pool.min_valid_pos[w] = p_end;
+                }
+            };
+            eng.append_swarm_tokens_with_taps(&mut swarm, w, &suffixes[w], base_eng_ckpt, Some(&mut cb))
+        } else {
+            eng.prefill_swarm_suffix(&mut swarm, w, &suffixes[w], base_eng_ckpt)
+        };
+        let res = match res {
+            Some(l) => Some(l),
+            None if pre_draft_pool.take().is_some() => {
+                // Reclaim optional ~295 MiB draft pool and retry mandatory suffix prefill once!
+                eng.prefill_swarm_suffix(&mut swarm, w, &suffixes[w], base_eng_ckpt)
+            }
+            None => None,
+        };
+        match res {
             Some(l) => first_logits[w] = Some(l),
             None => {
                 if eng.pos != prefix.len() {
@@ -1921,17 +2143,24 @@ pub(crate) fn handle_swarm_generate(
     let mut gear_shift_ms = 0.0f64;
     let mut tree_rounds = 0usize;
     let mut total_tree_acc = 0usize;
+    let mut mt_rounds = 0usize;
+    let mut mt_worker_rounds = 0usize;
+    let mut mt_tokens = 0usize;
     let mut export_ms = 0.0f64;
     let mut fallback_count = 0usize;
     let lenient_hits = 0usize;
 
     if !active_slots.is_empty() {
         let mut step_toks: Vec<u32> = Vec::with_capacity(n_workers);
+        let mut rem_gens: Vec<usize> = Vec::with_capacity(n_workers);
         let mut next_active: Vec<u32> = Vec::with_capacity(n_workers);
         let mut gear_shift_disabled = false;
+        let mut mt_disabled = false;
+        let mut draft_pool: Option<DraftSwarmPool> = pre_draft_pool;
 
         while !active_slots.is_empty() {
             if active_slots.len() == 1 && !gear_shift_disabled {
+                draft_pool = None; // release ~295 MiB pool before B=1 stage-in!
                 if let Some(d) = df.as_mut() {
                     let ckpt_pair = active_prefix_ckpt.filter(|(_, df_c)| {
                         df_c.is_valid() && df_c.injected_pos == prefix.len()
@@ -1964,6 +2193,68 @@ pub(crate) fn handle_swarm_generate(
                 }
             }
 
+            if (2..=4).contains(&active_slots.len()) && !mt_disabled {
+                if let Some(d) = df.as_ref() {
+                    if draft_pool.is_none() {
+                        match d.try_init_swarm_pool(n_workers.min(4)) {
+                            Some(p) => draft_pool = Some(p),
+                            None => {
+                                mt_disabled = true;
+                                fallback_count += 1;
+                            }
+                        }
+                    }
+                    if let Some(pool) = draft_pool.as_mut() {
+                        step_toks.clear();
+                        rem_gens.clear();
+                        for &s in &active_slots {
+                            let w = s as usize;
+                            step_toks.push(pending_next[w]);
+                            rem_gens.push(worker_max_gen[w].saturating_sub(gens[w].len()));
+                        }
+                        let base_df_ckpt = active_prefix_ckpt
+                            .map(|(_, df_c)| df_c)
+                            .filter(|c| c.is_valid() && c.injected_pos == prefix.len());
+                        match run_multi_tree_round(
+                            eng, d, pool, &mut swarm, base_df_ckpt,
+                            &active_slots, &step_toks, &rem_gens, false, None, &stop_tokens,
+                            |wi, logits| {
+                                let w = active_slots[wi] as usize;
+                                sample_logits(logits, temp, top_k, top_p, min_p, &mut rngs[w])
+                            },
+                        ) {
+                            MultiTreeRoundOut::Done { total_emitted, workers, .. } => {
+                                steps += 1;
+                                mt_rounds += 1;
+                                mt_worker_rounds += active_slots.len();
+                                mt_tokens += total_emitted;
+                                total_gen_toks += total_emitted;
+                                decode_gen_toks += total_emitted;
+                                next_active.clear();
+                                for (wi, wout) in workers.into_iter().enumerate() {
+                                    let s = active_slots[wi];
+                                    let w = s as usize;
+                                    gens[w].extend_from_slice(&wout.emitted);
+                                    if let Some(fin) = wout.finish_reason {
+                                        finish_reasons[w] = fin;
+                                    } else if let Some(np) = wout.next_pending {
+                                        pending_next[w] = np;
+                                        next_active.push(s);
+                                    }
+                                }
+                                std::mem::swap(&mut active_slots, &mut next_active);
+                                continue;
+                            }
+                            MultiTreeRoundOut::Fallback => {
+                                mt_disabled = true;
+                                fallback_count += 1;
+                                draft_pool = None;
+                            }
+                        }
+                    }
+                }
+            }
+
             let max_st = active_slots.iter().map(|&s| swarm.worker_steps[s as usize]).max().unwrap_or(0);
             if max_st >= swarm.global_cap && !eng.try_grow_swarm(&mut swarm, max_st) {
                 // Reclaim any temporary staging headroom in self.kv_buf and retry once before marking OOM!
@@ -1981,6 +2272,11 @@ pub(crate) fn handle_swarm_generate(
             }
 
             eng.forward_swarm_step_slots(&mut swarm, &active_slots, &step_toks, None);
+            if let Some(pool) = draft_pool.as_mut() {
+                for &s in &active_slots {
+                    pool.invalidate_slot(s as usize);
+                }
+            }
             steps += 1;
 
             next_active.clear();
@@ -2011,13 +2307,14 @@ pub(crate) fn handle_swarm_generate(
         0.0
     };
     let mean_acc = if tree_rounds > 0 { total_tree_acc as f64 / tree_rounds as f64 } else { 0.0 };
+    let mt_mean_acc = if mt_worker_rounds > 0 { mt_tokens as f64 / mt_worker_rounds as f64 } else { 0.0 };
     eprintln!(
-        "[muse-metal swarm] workers={} prefix={} (cached={}, prefill={:.1}ms, suf_pre={:.1}ms) steps={} gen_tok={} ({:.1}ms, {:.1} agg tok/s) b1_tail={} gs_ms={:.1} rounds={} mean_acc={:.2} exp_ms={:.1} fb={} lenient={}",
+        "[muse-metal swarm] workers={} prefix={} (cached={}, prefill={:.1}ms, suf_pre={:.1}ms) steps={} gen_tok={} ({:.1}ms, {:.1} agg tok/s) mt_rounds={} mt_tok={} mt_acc={:.2} b1_tail={} gs_ms={:.1} rounds={} mean_acc={:.2} exp_ms={:.1} fb={} lenient={}",
         n_workers, prefix.len(), start_idx, prefill_ms, suffix_prefill_ms, steps, total_gen_toks, decode_ms, agg_tps,
-        b1_tail_tokens, gear_shift_ms, tree_rounds, mean_acc, export_ms, fallback_count, lenient_hits
+        mt_rounds, mt_tokens, mt_mean_acc, b1_tail_tokens, gear_shift_ms, tree_rounds, mean_acc, export_ms, fallback_count, lenient_hits
     );
 
-    let mut out = String::with_capacity(total_gen_toks * 7 + n_workers * 64 + 256);
+    let mut out = String::with_capacity(total_gen_toks * 7 + n_workers * 64 + 320);
     out.push_str(r#"{"workers":["#);
     for w in 0..n_workers {
         if w > 0 { out.push(','); }
@@ -2029,9 +2326,9 @@ pub(crate) fn handle_swarm_generate(
         out.push_str(&format!(r#"],"finish_reason":"{}"}}"#, finish_reasons[w]));
     }
     out.push_str(&format!(
-        r#"],"prefix_tokens":{},"cached_tokens":{},"prefill_ms":{:.2},"suffix_prefill_ms":{:.2},"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2},"b1_tail_tokens":{},"gear_shift_ms":{:.2},"tree_rounds":{},"mean_acc":{:.2},"export_ms":{:.2},"fallback_count":{},"lenient_hits":{}}}"#,
+        r#"],"prefix_tokens":{},"cached_tokens":{},"prefill_ms":{:.2},"suffix_prefill_ms":{:.2},"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2},"mt_rounds":{},"mt_tokens":{},"mt_mean_acc":{:.2},"b1_tail_tokens":{},"gear_shift_ms":{:.2},"tree_rounds":{},"mean_acc":{:.2},"export_ms":{:.2},"fallback_count":{},"lenient_hits":{}}}"#,
         prefix.len(), start_idx, total_prefill_ms, suffix_prefill_ms, decode_ms, steps, total_gen_toks, agg_tps,
-        b1_tail_tokens, gear_shift_ms, tree_rounds, mean_acc, export_ms, fallback_count, lenient_hits
+        mt_rounds, mt_tokens, mt_mean_acc, b1_tail_tokens, gear_shift_ms, tree_rounds, mean_acc, export_ms, fallback_count, lenient_hits
     ));
     (200, out)
 }
@@ -2095,8 +2392,11 @@ pub(crate) fn handle_session_open(
     if max_workers < 1 || max_workers > crate::engine::MAX_BATCH {
         return (400, format!(r#"{{"error":"max_workers {max_workers} out of 1..={}"}}"#, crate::engine::MAX_BATCH));
     }
-    // Keep any existing ActiveSession intact until the new session's prefix, checkpoint, and swarm
-    // all allocate cleanly (callers reclaiming a large prior session should invoke /session/close first).
+    // Reclaim any optional ~295 MiB speculative draft pool on an existing session before allocating the new one,
+    // while keeping the existing session's canonical KV/slots intact until the new session succeeds!
+    if let Some(old) = active_session.as_mut() {
+        old.draft_pool = None;
+    }
     let (start_idx, prefill_ms) = match sync_prefix_kv(&prefix, eng, df, cached_tokens, cache, pinned_snap, true) {
         Ok(v) => v,
         Err(msg) => return (500, format!(r#"{{"error":"{msg}"}}"#)),
@@ -2139,6 +2439,7 @@ pub(crate) fn handle_session_open(
         prefix_logits,
         base_ckpt,
         df_base_ckpt,
+        draft_pool: None,
         swarm,
         slots,
     });
@@ -2151,7 +2452,7 @@ pub(crate) fn handle_session_open(
     )
 }
 
-fn handle_session_drop_slot(body: &str, active_session: &mut Option<ActiveSession>) -> String {
+pub(crate) fn handle_session_drop_slot(body: &str, active_session: &mut Option<ActiveSession>) -> String {
     let Some(sess) = active_session.as_mut() else {
         return r#"{"error":"no active session"}"#.to_string();
     };
@@ -2171,6 +2472,9 @@ fn handle_session_drop_slot(body: &str, active_session: &mut Option<ActiveSessio
     sess.swarm.worker_steps[slot] = 0;
     sess.slots[slot].committed_tokens.clear();
     sess.slots[slot].initialized = false;
+    if let Some(pool) = sess.draft_pool.as_mut() {
+        pool.invalidate_slot(slot);
+    }
     format!(r#"{{"session_id":{},"dropped_slot":{}}}"#, sess.session_id, slot)
 }
 
@@ -2239,6 +2543,8 @@ pub(crate) fn handle_session_step(
     let mut prefix_resync_ms = 0.0f64;
     let df_pos_desynced = df.as_ref().map_or(false, |d| d.injected_pos != sess.prefix.len());
     if *cached_tokens != sess.prefix || eng.pos != sess.prefix.len() || df_pos_desynced {
+        // Reclaim optional ~295 MiB draft pool BEFORE mandatory prefix resync KV allocation (it would be invalidated anyway)!
+        sess.draft_pool = None;
         let (_, ms) = match sync_prefix_kv(&sess.prefix, eng, df, cached_tokens, cache, pinned_snap, true) {
             Ok(v) => v,
             Err(msg) => return format!(r#"{{"error":"{msg}"}}"#),
@@ -2257,13 +2563,17 @@ pub(crate) fn handle_session_step(
         }
     }
     if !eng.try_grow_kv(sess.prefix.len() + max_needed_tail) {
-        return format!(
-            r#"{{"error":"session engine kv preflight growth failed for {} total tokens (cap={})"}}"#,
-            sess.prefix.len() + max_needed_tail, eng.global_kv_cap
-        );
+        // Reclaim optional ~295 MiB speculative draft pool before failing mandatory engine KV growth!
+        if sess.draft_pool.take().is_none() || !eng.try_grow_kv(sess.prefix.len() + max_needed_tail) {
+            return format!(
+                r#"{{"error":"session engine kv preflight growth failed for {} total tokens (cap={})"}}"#,
+                sess.prefix.len() + max_needed_tail, eng.global_kv_cap
+            );
+        }
     }
     if max_needed_tail > sess.swarm.global_cap && !eng.try_grow_swarm(&mut sess.swarm, max_needed_tail - 1) {
-        // Reclaim any oversized engine KV from a prior request down to exact staging need and retry once!
+        // Reclaim optional draft pool + oversized engine KV down to exact staging need and retry once!
+        sess.draft_pool = None;
         let _ = eng.try_shrink_kv_to(sess.prefix.len() + max_needed_tail);
         if !eng.try_grow_swarm(&mut sess.swarm, max_needed_tail - 1) {
             return format!(
@@ -2316,6 +2626,9 @@ pub(crate) fn handle_session_step(
                 let Some(l) = eng.append_swarm_tokens(&mut sess.swarm, s, delta, &sess.base_ckpt) else {
                     return format!(r#"{{"error":"swarm kv append failed ({} tokens) for slot {s}"}}"#, delta.len());
                 };
+                if let Some(pool) = sess.draft_pool.as_mut() {
+                    pool.invalidate_slot(s);
+                }
                 sess.slots[s].committed_tokens.extend_from_slice(delta);
                 inc_prefill_toks += delta.len();
                 first_logits[i] = Some(l);
@@ -2330,6 +2643,9 @@ pub(crate) fn handle_session_step(
                     sess.swarm.worker_steps[s] = prev_step;
                     return format!(r#"{{"error":"swarm kv re-eval failed for slot {s}"}}"#);
                 };
+                if let Some(pool) = sess.draft_pool.as_mut() {
+                    pool.invalidate_slot(s);
+                }
                 sess.slots[s].committed_tokens.clear();
                 sess.slots[s].committed_tokens.extend_from_slice(&tails[i]);
                 replay_prefill_toks += tails[i].len();
@@ -2351,6 +2667,9 @@ pub(crate) fn handle_session_step(
                 first_logits[i] = Some(l);
             } else {
                 sess.slots[s].committed_tokens.clear();
+            }
+            if let Some(pool) = sess.draft_pool.as_mut() {
+                pool.invalidate_slot(s);
             }
             slot_resets += 1;
         }
@@ -2390,6 +2709,9 @@ pub(crate) fn handle_session_step(
     let mut gear_shift_ms = 0.0f64;
     let mut tree_rounds = 0usize;
     let mut total_tree_acc = 0usize;
+    let mut mt_rounds = 0usize;
+    let mut mt_worker_rounds = 0usize;
+    let mut mt_tokens = 0usize;
     let mut export_ms = 0.0f64;
     let mut fallback_count = 0usize;
     let lenient_hits = 0usize;
@@ -2397,11 +2719,15 @@ pub(crate) fn handle_session_step(
     if !active_indices.is_empty() {
         let mut active_slots: Vec<u32> = Vec::with_capacity(n_req);
         let mut step_toks: Vec<u32> = Vec::with_capacity(n_req);
+        let mut rem_gens: Vec<usize> = Vec::with_capacity(n_req);
         let mut next_active: Vec<usize> = Vec::with_capacity(n_req);
         let mut gear_shift_disabled = false;
+        let mut mt_disabled = false;
 
         while !active_indices.is_empty() {
             if active_indices.len() == 1 && !gear_shift_disabled {
+                // Release optional ~295 MiB multi-tree pool before B=1 staging/export!
+                sess.draft_pool = None;
                 if let Some(d) = df.as_mut() {
                     if sess.base_ckpt.is_valid()
                         && sess.base_ckpt.pos == sess.prefix.len()
@@ -2437,13 +2763,87 @@ pub(crate) fn handle_session_step(
                 }
             }
 
+            if (2..=4).contains(&active_indices.len()) && !mt_disabled {
+                if let Some(d) = df.as_ref() {
+                    if sess.draft_pool.is_none() {
+                        match d.try_init_swarm_pool(sess.slots.len().min(4)) {
+                            Some(p) => sess.draft_pool = Some(p),
+                            None => {
+                                mt_disabled = true;
+                                fallback_count += 1;
+                            }
+                        }
+                    }
+                    if let Some(pool) = sess.draft_pool.as_mut() {
+                        active_slots.clear();
+                        step_toks.clear();
+                        rem_gens.clear();
+                        for &i in &active_indices {
+                            active_slots.push(req_slots[i]);
+                            step_toks.push(pending_next[i]);
+                            rem_gens.push(worker_max_gen[i].saturating_sub(gens[i].len()));
+                        }
+                        let base_df_ckpt = if sess.df_base_ckpt.is_valid()
+                            && sess.df_base_ckpt.injected_pos == sess.prefix.len()
+                        {
+                            Some(&sess.df_base_ckpt)
+                        } else {
+                            None
+                        };
+                        let sess_slots = &mut sess.slots;
+                        match run_multi_tree_round(
+                            eng, d, pool, &mut sess.swarm, base_df_ckpt,
+                            &active_slots, &step_toks, &rem_gens, true, None, &stop_tokens,
+                            |wi, logits| {
+                                let s = active_slots[wi] as usize;
+                                sample_logits(logits, temp, top_k, top_p, min_p, &mut sess_slots[s].rng)
+                            },
+                        ) {
+                            MultiTreeRoundOut::Done { total_emitted, workers, .. } => {
+                                steps += 1;
+                                mt_rounds += 1;
+                                mt_worker_rounds += active_indices.len();
+                                mt_tokens += total_emitted;
+                                total_gen_toks += total_emitted;
+                                decode_gen_toks += total_emitted;
+                                next_active.clear();
+                                for (wi, wout) in workers.into_iter().enumerate() {
+                                    let i = active_indices[wi];
+                                    let s = req_slots[i] as usize;
+                                    sess_slots[s].committed_tokens.extend_from_slice(&wout.committed);
+                                    gens[i].extend_from_slice(&wout.emitted);
+                                    if let Some(fin) = wout.finish_reason {
+                                        finish_reasons[i] = fin;
+                                    } else if let Some(np) = wout.next_pending {
+                                        pending_next[i] = np;
+                                        next_active.push(i);
+                                    }
+                                }
+                                std::mem::swap(&mut active_indices, &mut next_active);
+                                continue;
+                            }
+                            MultiTreeRoundOut::Fallback => {
+                                mt_disabled = true;
+                                fallback_count += 1;
+                                sess.draft_pool = None;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if active_indices.len() > 4 && sess.draft_pool.is_some() {
+                // Reclaim optional ~295 MiB multi-tree pool while decoding wide B > 4 bursts!
+                sess.draft_pool = None;
+            }
             let max_st = active_indices
                 .iter()
                 .map(|&i| sess.swarm.worker_steps[req_slots[i] as usize])
                 .max()
                 .unwrap_or(0);
             if max_st >= sess.swarm.global_cap && !eng.try_grow_swarm(&mut sess.swarm, max_st) {
-                // Reclaim temporary staging headroom in self.kv_buf and retry once before returning oom!
+                // Reclaim optional ~295 MiB draft pool + temporary staging headroom in self.kv_buf and retry once!
+                sess.draft_pool = None;
                 let _ = eng.try_shrink_kv_to(sess.prefix.len());
                 if !eng.try_grow_swarm(&mut sess.swarm, max_st) {
                     // Preserve all already-committed KV and generated tokens cleanly instead of discarding state!
@@ -2465,6 +2865,11 @@ pub(crate) fn handle_session_step(
             }
 
             eng.forward_swarm_step_slots(&mut sess.swarm, &active_slots, &step_toks, None);
+            if let Some(pool) = sess.draft_pool.as_mut() {
+                for &s in &active_slots {
+                    pool.invalidate_slot(s as usize);
+                }
+            }
             steps += 1;
 
             next_active.clear();
@@ -2494,18 +2899,19 @@ pub(crate) fn handle_session_step(
         0.0
     };
     let mean_acc = if tree_rounds > 0 { total_tree_acc as f64 / tree_rounds as f64 } else { 0.0 };
+    let mt_mean_acc = if mt_worker_rounds > 0 { mt_tokens as f64 / mt_worker_rounds as f64 } else { 0.0 };
     eprintln!(
-        "[muse-metal session/step] id={} ready={} inc_pre={} replay={} resets={} hits={} pre_ms={:.1} steps={} gen={} ({:.1}ms, {:.1} agg tok/s) b1_tail={} gs_ms={:.1} rounds={} mean_acc={:.2} exp_ms={:.1} fb={} lenient={} kv={:.2}GiB eng_kv={:.2}GiB gpu={:.2}/{:.2}GiB",
+        "[muse-metal session/step] id={} ready={} inc_pre={} replay={} resets={} hits={} pre_ms={:.1} steps={} gen={} ({:.1}ms, {:.1} agg tok/s) mt_rounds={} mt_tok={} mt_acc={:.2} b1_tail={} gs_ms={:.1} rounds={} mean_acc={:.2} exp_ms={:.1} fb={} lenient={} kv={:.2}GiB eng_kv={:.2}GiB gpu={:.2}/{:.2}GiB",
         sess.session_id, n_req, inc_prefill_toks, replay_prefill_toks, slot_resets, slot_cache_hits,
         append_prefill_ms + prefix_resync_ms, steps, total_gen_toks, decode_ms, agg_tps,
-        b1_tail_tokens, gear_shift_ms, tree_rounds, mean_acc, export_ms, fallback_count, lenient_hits,
+        mt_rounds, mt_tokens, mt_mean_acc, b1_tail_tokens, gear_shift_ms, tree_rounds, mean_acc, export_ms, fallback_count, lenient_hits,
         sess.swarm.kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         eng.kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         eng.gpu.current_allocated_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
         eng.gpu.recommended_working_set_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
     );
 
-    let mut out = String::with_capacity(total_gen_toks * 7 + n_req * 96 + 384);
+    let mut out = String::with_capacity(total_gen_toks * 7 + n_req * 96 + 448);
     out.push_str(r#"{"workers":["#);
     for i in 0..n_req {
         if i > 0 { out.push(','); }
@@ -2518,9 +2924,9 @@ pub(crate) fn handle_session_step(
         out.push_str(&format!(r#"],"finish_reason":"{}"}}"#, finish_reasons[i]));
     }
     out.push_str(&format!(
-        r#"],"session_id":{},"prefix_resync_ms":{:.2},"append_prefill_ms":{:.2},"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2},"b1_tail_tokens":{},"gear_shift_ms":{:.2},"tree_rounds":{},"mean_acc":{:.2},"export_ms":{:.2},"fallback_count":{},"lenient_hits":{},"incremental_prefill_tokens":{},"replayed_prefill_tokens":{},"slot_resets":{},"slot_cache_hits":{},"kv_bytes":{}}}"#,
+        r#"],"session_id":{},"prefix_resync_ms":{:.2},"append_prefill_ms":{:.2},"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2},"mt_rounds":{},"mt_tokens":{},"mt_mean_acc":{:.2},"b1_tail_tokens":{},"gear_shift_ms":{:.2},"tree_rounds":{},"mean_acc":{:.2},"export_ms":{:.2},"fallback_count":{},"lenient_hits":{},"incremental_prefill_tokens":{},"replayed_prefill_tokens":{},"slot_resets":{},"slot_cache_hits":{},"kv_bytes":{}}}"#,
         sess.session_id, prefix_resync_ms, append_prefill_ms, decode_ms, steps, total_gen_toks, agg_tps,
-        b1_tail_tokens, gear_shift_ms, tree_rounds, mean_acc, export_ms, fallback_count, lenient_hits,
+        mt_rounds, mt_tokens, mt_mean_acc, b1_tail_tokens, gear_shift_ms, tree_rounds, mean_acc, export_ms, fallback_count, lenient_hits,
         inc_prefill_toks, replay_prefill_toks, slot_resets, slot_cache_hits, sess.swarm.kv_bytes
     ));
     out

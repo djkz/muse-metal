@@ -17,6 +17,7 @@ fn main() {
     let mut model = String::from("Muse-Glimmer-1.5-30B-Q8_HYBRID.gguf");
     let mut tokens: Vec<u32> = vec![200000];
     let mut n_gen: usize = 16;
+    let mut n_gen_explicit: Option<usize> = None;
     let mut topk: usize = 10;
     let mut batch: usize = 16;
     let mut verify_bench: bool = false;
@@ -24,7 +25,9 @@ fn main() {
     let mut selftest: bool = false;
     let mut selftest_12: bool = false;
     let mut selftest_13: bool = false;
+    let mut selftest_14: bool = false;
     let mut kv_bench: bool = false;
+    let mut multitree_bench: bool = false;
     let mut draft_path: Option<String> = None;
     let mut kv_dir: Option<PathBuf> = None;
     let mut spec_parity: bool = false;
@@ -40,7 +43,7 @@ fn main() {
         match args[i].as_str() {
             "-m" | "--model" => { i += 1; model = args[i].clone(); }
             "-md" | "--draft" => { i += 1; draft_path = Some(args[i].clone()); }
-            "-n" | "--gen" => { i += 1; n_gen = args[i].parse().unwrap(); }
+            "-n" | "--gen" => { i += 1; n_gen = args[i].parse().unwrap(); n_gen_explicit = Some(n_gen); }
             "-b" | "--batch" => { i += 1; batch = args[i].parse().unwrap(); }
             "--topk" => { i += 1; topk = args[i].parse().unwrap(); }
             "--verify-bench" => { verify_bench = true; }
@@ -48,7 +51,9 @@ fn main() {
             "--selftest" => { selftest = true; }
             "--selftest-12" => { selftest_12 = true; }
             "--selftest-13" => { selftest_13 = true; }
+            "--selftest-14" => { selftest_14 = true; }
             "--kv-bench" => { kv_bench = true; }
+            "--multitree-bench" => { multitree_bench = true; }
             "--kv-dir" => { i += 1; kv_dir = Some(PathBuf::from(&args[i])); }
             "--spec-parity" => { spec_parity = true; }
             "--bench-think" => { bench_think = true; }
@@ -67,7 +72,7 @@ fn main() {
     }
 
     let mut eng = MuseEngine::load(&model).expect("load model");
-    if selftest || selftest_12 || selftest_13 {
+    if selftest || selftest_12 || selftest_13 || selftest_14 {
         let mut df = draft_path.map(|dp| {
             let d = DFlash2::load(&dp, eng.n_vocab, Some(&eng.gpu)).expect("load dflash2");
             assert_eq!(d.target_layers.as_slice(), &engine::DFLASH_TAPS, "DFlash2 target_layers mismatch");
@@ -78,9 +83,19 @@ fn main() {
             run_selftest_12_gearshift(&mut eng, &mut d);
         } else if selftest_13 {
             run_selftest_13_kv_snapshots(&mut eng, &mut df);
+        } else if selftest_14 {
+            assert!(df.is_some(), "--selftest-14 requires --draft");
+            run_selftest_14_multitree(&mut eng, &mut df);
         } else {
             run_selftest(&mut eng, &mut df);
         }
+        return;
+    }
+    if multitree_bench {
+        let dp = draft_path.expect("--multitree-bench requires --draft");
+        let mut df = DFlash2::load(&dp, eng.n_vocab, Some(&eng.gpu)).expect("load dflash2");
+        assert_eq!(df.target_layers.as_slice(), &engine::DFLASH_TAPS, "DFlash2 target_layers mismatch");
+        run_multitree_bench(&mut eng, &mut df, n_gen_explicit);
         return;
     }
     if kv_bench {
@@ -756,6 +771,11 @@ fn run_selftest(eng: &mut MuseEngine, df: &mut Option<DFlash2>) {
         println!("[SKIP] 12. Dynamic B=1 DFlash-2 Gear-Shift (pass --draft <dflash.gguf> to run Selftest #12)");
     }
     run_selftest_13_kv_snapshots(eng, df);
+    if df.is_some() {
+        run_selftest_14_multitree(eng, df);
+    } else {
+        println!("[SKIP] 14. Batched Multi-Tree Speculative Swarm (pass --draft <dflash.gguf> to run Selftest #14)");
+    }
     println!("ALL SELFTESTS PASSED!");
 }
 
@@ -2590,4 +2610,1068 @@ fn run_kv_bench(eng: &mut MuseEngine, df: &mut Option<DFlash2>) {
         lr100_2.load_ms, gib / (lr100_2.load_ms / 1000.0),
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+fn run_selftest_14_multitree(eng: &mut MuseEngine, df_opt: &mut Option<DFlash2>) {
+    use dflash2::{DraftCheckpoint, DraftTree};
+    use engine::MusePromptCheckpoint;
+    use objc2_metal::MTLBuffer;
+    use server::{
+        handle_generate, handle_kv_load, handle_kv_save, handle_session_close,
+        handle_session_drop_slot, handle_session_open, handle_session_step,
+        handle_swarm_generate, run_multi_tree_round, sample_logits, target_dist, ActiveSession,
+        MultiTreeRoundOut, PromptCache, Rng,
+    };
+
+    let tok = tokenizer::Tokenizer::load(&eng.gguf);
+
+    let tv_distance = |ref_l: &[f32], got_l: &[f32]| -> f32 {
+        // Pure temp=0.6 top_k=64 softmax TV (avoids discontinuous min_p/top_p step-function cliffs on flat synthetic tokens!)
+        let p_ref = target_dist(ref_l, 0.6, 64, 1.0, 0.0);
+        let p_got = target_dist(got_l, 0.6, 64, 1.0, 0.0);
+        let mut tv = 0.0f32;
+        for &(tid, rv) in &p_ref {
+            let gv = p_got.iter().find(|&&(t, _)| t == tid).map_or(0.0, |&(_, v)| v);
+            tv += (rv - gv).abs();
+        }
+        for &(tid, gv) in &p_got {
+            if !p_ref.iter().any(|&(t, _)| t == tid) {
+                tv += gv;
+            }
+        }
+        0.5 * tv
+    };
+
+    let sync_both = |eng: &mut MuseEngine,
+                     df: &mut DFlash2,
+                     prefix: &[u32]|
+     -> (MusePromptCheckpoint, DraftCheckpoint, Vec<f32>) {
+        eng.reset();
+        df.reset();
+        let _ = eng.try_shrink_kv_to(prefix.len());
+        assert!(eng.try_grow_kv(prefix.len()), "selftest14 prefix kv grow failed");
+        let inject_start = prefix.len().saturating_sub(df.swa_cap);
+        let mut off = 0usize;
+        while off < prefix.len() {
+            let end = (off + engine::MAX_BATCH).min(prefix.len());
+            let is_last = end == prefix.len();
+            let need_inj = end > inject_start;
+            let p0 = eng.pos;
+            eng.forward_batch(&prefix[off..end], u8::from(is_last), need_inj);
+            if need_inj {
+                df.inject(&eng.tap_buf, p0, end - off);
+            } else {
+                df.skip_prefill(end - off);
+            }
+            off = end;
+        }
+        let logits = eng.logits().to_vec();
+        let mut e_ckpt = MusePromptCheckpoint::default();
+        let mut d_ckpt = DraftCheckpoint::default();
+        assert!(eng.try_save_checkpoint(&mut e_ckpt), "selftest14 save eng ckpt");
+        assert!(df.try_save_checkpoint(&mut d_ckpt), "selftest14 save df ckpt");
+        (e_ckpt, d_ckpt, logits)
+    };
+
+    // 14.1 — Batched DFlash-2 worker isolation (B=4 heterogeneous histories, permutation invariance, full-tree parity vs B=1!)
+    {
+        let df = df_opt.as_mut().expect("selftest14 requires draft");
+        let pre: Vec<u32> = tok.encode("fn fibonacci(n: u64) -> u64 {\n    match n {\n", true);
+        let tails: [Vec<u32>; 4] = [
+            vec![],
+            tok.encode("        0 => 0,\n", false),
+            tok.encode("        0 => 0,\n        1 => 1,\n        _ => {\n            let mut a = 0;\n            let mut b = 1;\n", false),
+            tok.encode("        0 | 1 => n,\n        _ => fibonacci(n - 1) + fibonacci(n - 2),\n    }\n}\n// Helper tests:\n", false),
+        ];
+        let anchors: [u32; 4] = [
+            tok.encode(" ", false)[0],
+            tok.encode("1", false)[0],
+            tok.encode("for", false)[0],
+            tok.encode("fn", false)[0],
+        ];
+        let mut pool = df.try_init_swarm_pool(4).expect("init 4-lane draft pool");
+        let mut standalone_trees_16: Vec<DraftTree> = Vec::with_capacity(4);
+
+        for wi in 0..4 {
+            let mut seq = pre.clone();
+            seq.extend_from_slice(&tails[wi]);
+            let (_, d_ckpt, _) = sync_both(eng, df, &seq);
+            let t16 = df.draft_tree(&eng.w_buf, eng.emb, eng.out_w, anchors[wi], seq.len());
+            standalone_trees_16.push(t16);
+            df.seed_swarm_slot(&mut pool, wi, seq.len(), Some(&d_ckpt));
+        }
+
+        let batch_0123 = df.draft_trees_batch(&pool, &eng.w_buf, eng.emb, eng.out_w, &[0, 1, 2, 3], &anchors, 16);
+        let perm_slots = [3u32, 0, 2, 1];
+        let perm_anchors = [anchors[3], anchors[0], anchors[2], anchors[1]];
+        let batch_perm = df.draft_trees_batch(&pool, &eng.w_buf, eng.emb, eng.out_w, &perm_slots, &perm_anchors, 16);
+        let mut node_matches = 0usize;
+        let mut node_total = 0usize;
+        for (pi, &orig_w) in perm_slots.iter().enumerate() {
+            let ow = orig_w as usize;
+            // Permutation invariance MUST be 100% exact (zero cross-worker conv/SDPA/norm leakage!)
+            assert_eq!(batch_perm[pi].toks, batch_0123[ow].toks, "14.1 perm toks mismatch w={ow}");
+            assert_eq!(batch_perm[pi].depth, batch_0123[ow].depth, "14.1 perm depth mismatch w={ow}");
+            assert_eq!(batch_perm[pi].mask, batch_0123[ow].mask, "14.1 perm mask mismatch w={ow}");
+            // Standalone B=1 vs batched B=4: verify full-tree agreement across all 16 nodes
+            assert_eq!(batch_0123[ow].toks[0], standalone_trees_16[ow].toks[0]);
+            assert_eq!(batch_0123[ow].toks[1], standalone_trees_16[ow].toks[1], "14.1 B=4 vs B=1 top-1 mismatch w={ow}");
+            for j in 0..16 {
+                node_total += 1;
+                if batch_0123[ow].toks[j] == standalone_trees_16[ow].toks[j]
+                    && batch_0123[ow].depth[j] == standalone_trees_16[ow].depth[j]
+                    && batch_0123[ow].mask[j] == standalone_trees_16[ow].mask[j]
+                {
+                    node_matches += 1;
+                }
+            }
+        }
+        // NRB=64 vs NRB=16 FP16 matmul can only perturb near-tied low-probability frontier leaves; require >= 60/64 exact nodes
+        assert!(node_matches >= 60, "14.1 B=4 vs B=1 full-tree match {node_matches}/{node_total} too low");
+        // Verify K=8 packing on B=2 (and permutation invariance on K=8 too!)
+        let batch_k8 = df.draft_trees_batch(&pool, &eng.w_buf, eng.emb, eng.out_w, &[0, 3], &[anchors[0], anchors[3]], 8);
+        let batch_k8_rev = df.draft_trees_batch(&pool, &eng.w_buf, eng.emb, eng.out_w, &[3, 0], &[anchors[3], anchors[0]], 8);
+        assert_eq!(batch_k8[0].toks.len(), 8);
+        assert_eq!(batch_k8[1].toks.len(), 8);
+        assert_eq!(batch_k8[0].toks, batch_k8_rev[1].toks, "14.1 K=8 perm w0 mismatch");
+        assert_eq!(batch_k8[1].toks, batch_k8_rev[0].toks, "14.1 K=8 perm w3 mismatch");
+        assert_eq!(batch_k8[0].toks[1], standalone_trees_16[0].toks[1], "14.1 K=8 w0 top-1 mismatch");
+        assert_eq!(batch_k8[1].toks[1], standalone_trees_16[3].toks[1], "14.1 K=8 w3 top-1 mismatch");
+        println!("  [14.1] batched DFlash-2 worker isolation (perm=4/4 exact, B=4 vs B=1 nodes={node_matches}/{node_total}, K=8 perm exact): PASS");
+    }
+
+    // 14.2 — Multi-tree verify logits + filtered-distribution parity vs standalone B=1 forward_batch_tree
+    //        across short, SWA-wrap (2047/2048/2049/2600), heterogeneous private tails [0, 5, 300, 2100], and perm [3, 0, 2, 1]!
+    {
+        let df = df_opt.as_mut().expect("selftest14 requires draft");
+        let make_branching_tree = |seed_tok: u32, k: usize| -> DraftTree {
+            let mut toks = Vec::with_capacity(k);
+            let mut depth = [0u32; 16];
+            let mut mask = [0u32; 16];
+            let mut children = vec![Vec::new(); k];
+            let parents: [usize; 16] = [0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+            for i in 0..k {
+                toks.push(seed_tok + (i as u32) * 13);
+                if i == 0 {
+                    depth[0] = 0;
+                    mask[0] = 1u32;
+                } else {
+                    let p = parents[i];
+                    depth[i] = depth[p] + 1;
+                    mask[i] = mask[p] | (1u32 << i);
+                    children[p].push(i);
+                }
+            }
+            DraftTree { toks, depth, mask, children }
+        };
+
+        let pool = df.try_init_swarm_pool(4).expect("14.2 pool");
+        let mut worst_diff = 0.0f32;
+        let mut worst_tv = 0.0f32;
+        let mut checked_rows = 0usize;
+        let mut argmax_ok = 0usize;
+
+        for &(p_len, tree_k, nw) in &[(120usize, 8usize, 2usize), (2047, 16, 4), (2048, 16, 4), (2049, 16, 4), (2600, 16, 4)] {
+            let prefix: Vec<u32> = (0..p_len).map(|k| if k == 0 { 200000 } else { (600 + (k * 37) % 15000) as u32 }).collect();
+            let (e_ckpt, _, _) = sync_both(eng, df, &prefix);
+            let mut sw = eng.init_swarm(4, 2400);
+            let tail_lens: [usize; 4] = if p_len == 2600 { [0, 5, 300, 2100] } else { [0, 3, 17, 64] };
+            let mut priv_tails: Vec<Vec<u32>> = Vec::with_capacity(4);
+            for s in 0..4 {
+                let tl = tail_lens[s];
+                let tvec: Vec<u32> = (0..tl).map(|k| (3000 + s * 700 + (k * 19) % 5000) as u32).collect();
+                if !tvec.is_empty() {
+                    let _ = eng.append_swarm_tokens(&mut sw, s, &tvec, &e_ckpt).expect("14.2 append");
+                }
+                priv_tails.push(tvec);
+            }
+            let active_slots: Vec<u32> = if nw == 4 { vec![3, 0, 2, 1] } else { vec![1, 0] };
+            let trees: Vec<DraftTree> = (0..nw).map(|wi| make_branching_tree(1000 + (wi as u32) * 311, tree_k)).collect();
+
+            eng.forward_swarm_tree_verify(&sw, &pool.verify_logits_buf, &active_slots, &trees, tree_k, None);
+            let got_rows: Vec<Vec<f32>> = (0..nw * tree_k).map(|r| pool.verify_logits_row(r).to_vec()).collect();
+
+            for (wi, &s) in active_slots.iter().enumerate() {
+                let mut full = prefix.clone();
+                full.extend_from_slice(&priv_tails[s as usize]);
+                eng.reset();
+                eng.prefill(&full, 64);
+                eng.forward_batch_tree(&trees[wi].toks, &trees[wi].depth, &trees[wi].mask, 2, false);
+                for j in 0..tree_k {
+                    let row = wi * tree_k + j;
+                    let ref_l = eng.logits_slot(j);
+                    let got_l = &got_rows[row];
+                    let d = max_abs_diff(ref_l, got_l);
+                    let tv = tv_distance(ref_l, got_l);
+                    worst_diff = worst_diff.max(d);
+                    worst_tv = worst_tv.max(tv);
+                    checked_rows += 1;
+                    if argmax_vec(ref_l) == argmax_vec(got_l) {
+                        argmax_ok += 1;
+                    }
+                    assert!(
+                        d < 0.025 && tv < 1e-2,
+                        "14.2 strict parity fail p_len={p_len} tree_k={tree_k} slot={s} node={j}: diff={d}, tv={tv}"
+                    );
+                }
+            }
+        }
+        assert_eq!(argmax_ok, checked_rows, "14.2 strict argmax parity {argmax_ok}/{checked_rows} != 100%");
+        println!(
+            "  [14.2] multi-tree verify strict parity (short/2047/2048/2049/2600 + tails=[0,5,300,2100] + perm=[3,0,2,1]): rows={checked_rows}, argmax={argmax_ok}/{checked_rows}, max_diff={worst_diff:.5}, max_tv={worst_tv:.5}: PASS"
+        );
+    }
+
+    // 14.3 — Ragged commit (non-contiguous winning paths + SWA +64 wrap mirror + compacted tap & draft-ring parity)
+    //        AND deterministic root/child/leaf/length stops with exact per-worker RNG parity!
+    {
+        let df = df_opt.as_mut().expect("selftest14 requires draft");
+        let prefix: Vec<u32> = (0..512usize).map(|k| if k == 0 { 200000 } else { (700 + (k * 43) % 12000) as u32 }).collect();
+        let (e_ckpt, d_ckpt, _) = sync_both(eng, df, &prefix);
+        let mut sw = eng.init_swarm(4, 2400);
+        // Put worker 0 at step=2045 so committing 7 tokens crosses SWA ring wrap 2048 -> [0..4) + mirror [2048..2052)!
+        let tail_lens = [2045usize, 0, 12, 300];
+        let mut priv_tails: Vec<Vec<u32>> = Vec::with_capacity(4);
+        for s in 0..4 {
+            let tvec: Vec<u32> = (0..tail_lens[s]).map(|k| (4000 + s * 500 + (k * 23) % 6000) as u32).collect();
+            if !tvec.is_empty() {
+                let _ = eng.append_swarm_tokens(&mut sw, s, &tvec, &e_ckpt).expect("14.3 append");
+            }
+            priv_tails.push(tvec);
+        }
+        // Explicitly preflight swarm global capacity across SWA wrap (step 2045 + 7 - 1 = 2051 >= 2048)!
+        assert!(eng.try_grow_swarm(&mut sw, 2051), "14.3 grow swarm across SWA wrap failed");
+
+        let mut pool = df.try_init_swarm_pool(4).expect("14.3 pool");
+        // Seed draft pool lanes cleanly (lane 1 at step=0 uses d_ckpt; others cold-start at prefix+step)
+        for s in 0..4 {
+            let ck = if tail_lens[s] == 0 { Some(&d_ckpt) } else { None };
+            df.seed_swarm_slot(&mut pool, s, prefix.len() + tail_lens[s], ck);
+        }
+
+        let make_tree = |seed_tok: u32| -> DraftTree {
+            let parents: [usize; 16] = [0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+            let mut toks = Vec::with_capacity(16);
+            let mut depth = [0u32; 16];
+            let mut mask = [0u32; 16];
+            let mut children = vec![Vec::new(); 16];
+            for i in 0..16 {
+                toks.push(seed_tok + (i as u32) * 17);
+                if i == 0 { depth[0] = 0; mask[0] = 1; } else {
+                    let p = parents[i];
+                    depth[i] = depth[p] + 1;
+                    mask[i] = mask[p] | (1u32 << i);
+                    children[p].push(i);
+                }
+            }
+            DraftTree { toks, depth, mask, children }
+        };
+        let trees: Vec<DraftTree> = (0..4).map(|w| make_tree(1200 + (w as u32) * 401)).collect();
+        let active_slots = [0u32, 1, 2, 3];
+        let win_paths: [&[usize]; 4] = [
+            &[0, 1, 3, 6, 9, 12, 15], // 7 tokens (crosses 2045 -> 2052 SWA wrap!)
+            &[0],                     // 1 token
+            &[0, 2, 5, 8],            // 4 tokens (non-contiguous branch!)
+            &[0, 1, 4],               // 3 tokens (different branch!)
+        ];
+        eng.forward_swarm_tree_verify(&sw, &pool.verify_logits_buf, &active_slots, &trees, 16, None);
+        let mut src_rows = Vec::new();
+        let mut dst_slots = Vec::new();
+        let mut dst_steps = Vec::new();
+        let mut inj_lanes = Vec::new();
+        let mut inj_abs_pos = Vec::new();
+        for wi in 0..4 {
+            let st0 = sw.worker_steps[wi];
+            for (ci, &ni) in win_paths[wi].iter().enumerate() {
+                src_rows.push((wi * 16 + ni) as u32);
+                dst_slots.push(wi as u32);
+                dst_steps.push((st0 + ci) as u32);
+                inj_lanes.push(wi as u32);
+                inj_abs_pos.push((prefix.len() + st0 + ci) as u32);
+            }
+        }
+        eng.commit_swarm_tree_kv(&mut sw, &src_rows, &dst_slots, &dst_steps);
+        assert_eq!(sw.worker_steps, vec![2045 + 7, 1, 12 + 4, 300 + 3]);
+
+        // Snapshot compacted taps + inject ragged rows into DFlash-2 pool + draft next trees!
+        let compacted_taps = eng.tap_slice(src_rows.len()).to_vec();
+        df.inject_swarm_batch(&mut pool, &eng.tap_buf, &inj_lanes, &inj_abs_pos);
+        for w in 0..4 {
+            assert_eq!(pool.injected_pos[w], prefix.len() + sw.worker_steps[w], "14.3 pool.injected_pos mismatch w={w}");
+        }
+        let probe_toks = [901u32, 902, 903, 904];
+        let post_inj_trees = df.draft_trees_batch(&pool, &eng.w_buf, eng.emb, eng.out_w, &[0, 1, 2, 3], &probe_toks, 16);
+
+        // Probe next token for all 4 workers via bare swarm step -> compare target logits, taps, AND draft trees vs standalone!
+        eng.forward_swarm_step_slots(&mut sw, &active_slots, &probe_toks, None);
+        let sw_probe_logits: Vec<Vec<f32>> = (0..4).map(|w| sw.logits_slot(w).to_vec()).collect();
+        let row_floats = engine::DFLASH_TAPS.len() * engine::E;
+        let mut tap_cursor = 0usize;
+        let mut max_commit_d = 0.0f32;
+        let mut max_tap_d = 0.0f32;
+        for w in 0..4 {
+            let mut full = prefix.clone();
+            full.extend_from_slice(&priv_tails[w]);
+            let base_len = full.len();
+            let win_toks: Vec<u32> = win_paths[w].iter().map(|&ni| trees[w].toks[ni]).collect();
+            eng.reset();
+            df.reset();
+            eng.prefill(&full, 64);
+            if tail_lens[w] == 0 {
+                df.restore_checkpoint(&d_ckpt);
+            } else {
+                df.skip_prefill(base_len);
+            }
+            eng.forward_batch(&win_toks, 0, true);
+            let ref_taps = eng.tap_slice(win_toks.len());
+            let got_taps = &compacted_taps[tap_cursor * row_floats..(tap_cursor + win_toks.len()) * row_floats];
+            let td = max_abs_diff(ref_taps, got_taps);
+            let ref_rms = (ref_taps.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / ref_taps.len().max(1) as f64).sqrt();
+            let err_rms = (ref_taps.iter().zip(got_taps.iter()).map(|(&a, &b)| { let d = (a - b) as f64; d * d }).sum::<f64>() / ref_taps.len().max(1) as f64).sqrt();
+            let rel_rms = err_rms / ref_rms.max(1e-9);
+            max_tap_d = max_tap_d.max(td);
+            assert!(
+                td < 0.25 && rel_rms < 1e-3,
+                "14.3 compacted tap diff too high w={w}: abs={td}, rel_rms={rel_rms}"
+            );
+            df.inject(&eng.tap_buf, base_len, win_toks.len());
+            // Direct element-by-element DFlash-2 KV ring comparison (all 5 layers x all ragged injected positions)!
+            let df_kv_dim = df.nkv * df.hd;
+            let df_cap = df.swa_cap;
+            let df_offs = df.layer_kv_offs();
+            let mut ring_sq_err = 0.0f64;
+            let mut ring_sq_ref = 0.0f64;
+            unsafe {
+                let ref_kv = df.kv_buf_ref().contents().as_ptr() as *const u16;
+                let pool_kv = pool.kv_buf.contents().as_ptr() as *const u16;
+                let w_off = w * (pool.worker_stride_halves as usize);
+                for &lo in &df_offs {
+                    let lo = lo as usize;
+                    let v_slab = df_cap * df_kv_dim;
+                    for ci in 0..win_toks.len() {
+                        let slot_p = (base_len + ci) % df_cap;
+                        let pos_off = slot_p * df_kv_dim;
+                        for is_v in [0usize, v_slab] {
+                            for d_i in 0..df_kv_dim {
+                                let rv = dflash2::f16_to_f32(*ref_kv.add(lo + is_v + pos_off + d_i)) as f64;
+                                let gv = dflash2::f16_to_f32(*pool_kv.add(w_off + lo + is_v + pos_off + d_i)) as f64;
+                                let diff = rv - gv;
+                                ring_sq_err += diff * diff;
+                                ring_sq_ref += rv * rv;
+                            }
+                        }
+                    }
+                }
+            }
+            let ring_rel_rms = (ring_sq_err / ring_sq_ref.max(1e-12)).sqrt();
+            assert!(
+                ring_rel_rms < 5e-3,
+                "14.3 direct DFlash-2 KV ring mismatch w={w}: rel_rms={ring_rel_rms}"
+            );
+            let ref_draft = df.draft_tree(&eng.w_buf, eng.emb, eng.out_w, probe_toks[w], base_len + win_toks.len());
+            assert_eq!(
+                post_inj_trees[w].toks[1], ref_draft.toks[1],
+                "14.3 post-ragged-inject draft top-1 mismatch w={w}"
+            );
+            tap_cursor += win_toks.len();
+
+            eng.forward_token(probe_toks[w], true);
+            let d = max_abs_diff(eng.logits(), &sw_probe_logits[w]);
+            max_commit_d = max_commit_d.max(d);
+            assert_eq!(eng.argmax().0, argmax_vec(&sw_probe_logits[w]), "14.3 ragged commit argmax mismatch w={w} (diff={d})");
+            assert!(d < 0.05, "14.3 ragged commit diff too high w={w}: {d}");
+        }
+
+        // Terminal stop & exact per-worker RNG draw parity across root, accepted-child, leaf/mismatch, AND length stops!
+        let prompt_code = tok.encode("pub fn sum_slice(xs: &[i32]) -> i32 {\n    let mut total = 0;\n", true);
+        let (_, d_ckpt_c, l_code) = sync_both(eng, df, &prompt_code);
+        let a_init = argmax_vec(&l_code);
+        // Find a seed where BOTH workers accept >= 3 tokens in one round so we have distinct root/child/leaf positions!
+        let mut found: Option<(u64, u64, Vec<u32>, Vec<u32>)> = None;
+        for base_s in 100u64..140u64 {
+            let mut sw_p = eng.init_swarm(2, 256);
+            let mut pool_p = df.try_init_swarm_pool(2).expect("14.3 probe pool");
+            let mut r0 = Rng::new(base_s * 17 + 1);
+            let mut r1 = Rng::new(base_s * 31 + 3);
+            if let MultiTreeRoundOut::Done { workers, .. } = run_multi_tree_round(
+                eng, df, &mut pool_p, &mut sw_p, Some(&d_ckpt_c),
+                &[0, 1], &[a_init, a_init], &[32, 32], true, Some(16), &[],
+                |wi, logits| sample_logits(logits, 0.6, 64, 0.95, 0.05, if wi == 0 { &mut r0 } else { &mut r1 }),
+            ) {
+                let e0 = &workers[0].emitted;
+                let e1 = &workers[1].emitted;
+                let e1_last = *e1.last().unwrap();
+                if e0.len() >= 3
+                    && e1.len() >= 3
+                    && e0[0] != e0[1]
+                    && !e1[..e1.len() - 1].contains(&e1_last)
+                {
+                    found = Some((base_s * 17 + 1, base_s * 31 + 3, e0.clone(), e1.clone()));
+                    break;
+                }
+            }
+        }
+        let (seed0, seed1, em0, em1) = found.expect("14.3 failed to find >=3-token acceptance probe round");
+
+        // Sub-case A1: worker 0 stops on ROOT (`em0[0]`, 1 draw)
+        {
+            let mut sw_a = eng.init_swarm(2, 256);
+            let mut pool_a = df.try_init_swarm_pool(2).expect("14.3 stopA pool");
+            let mut r0 = Rng::new(seed0);
+            let mut r1 = Rng::new(seed1);
+            let mut ref0 = Rng::new(seed0);
+            let _ = ref0.next_f64();
+            let out_a = run_multi_tree_round(
+                eng, df, &mut pool_a, &mut sw_a, Some(&d_ckpt_c),
+                &[0, 1], &[a_init, a_init], &[32, 32], true, Some(16), &[em0[0]],
+                |wi, logits| sample_logits(logits, 0.6, 64, 0.95, 0.05, if wi == 0 { &mut r0 } else { &mut r1 }),
+            );
+            match out_a {
+                MultiTreeRoundOut::Done { workers, .. } => {
+                    assert_eq!(workers[0].finish_reason, Some("stop"));
+                    assert_eq!(workers[0].emitted, vec![em0[0]]);
+                    assert_eq!(workers[0].committed, vec![a_init]);
+                    assert_eq!(sw_a.worker_steps[0], 1);
+                    assert_eq!(r0.next_f64().to_bits(), ref0.next_f64().to_bits(), "14.3 root-stop RNG drift");
+                }
+                MultiTreeRoundOut::Fallback => panic!("14.3 sub-case A1 fallback"),
+            }
+        }
+
+        // Sub-case A2: unconditional LENGTH stop on worker 1 (`rem_gen = 2`, empty `stop_tokens`, EXACTLY 2 RNG draws!)
+        {
+            let mut sw_len = eng.init_swarm(2, 256);
+            let mut pool_len = df.try_init_swarm_pool(2).expect("14.3 len pool");
+            let mut r0 = Rng::new(seed0);
+            let mut r1 = Rng::new(seed1);
+            let mut ref0 = Rng::new(seed0);
+            let mut ref1 = Rng::new(seed1);
+            for _ in 0..em0.len() { let _ = ref0.next_f64(); }
+            for _ in 0..2 { let _ = ref1.next_f64(); }
+            let out_len = run_multi_tree_round(
+                eng, df, &mut pool_len, &mut sw_len, Some(&d_ckpt_c),
+                &[0, 1], &[a_init, a_init], &[32, 2], true, Some(16), &[],
+                |wi, logits| sample_logits(logits, 0.6, 64, 0.95, 0.05, if wi == 0 { &mut r0 } else { &mut r1 }),
+            );
+            match out_len {
+                MultiTreeRoundOut::Done { workers, .. } => {
+                    assert_eq!(workers[0].finish_reason, None);
+                    assert_eq!(workers[0].emitted, em0);
+                    assert_eq!(r0.next_f64().to_bits(), ref0.next_f64().to_bits(), "14.3 free-worker RNG drift");
+                    assert_eq!(workers[1].finish_reason, Some("length"));
+                    assert_eq!(workers[1].emitted, vec![em1[0], em1[1]]);
+                    assert_eq!(workers[1].committed, vec![a_init, em1[0]]);
+                    assert_eq!(sw_len.worker_steps[1], 2);
+                    assert_eq!(r1.next_f64().to_bits(), ref1.next_f64().to_bits(), "14.3 length-stop RNG drift");
+                }
+                MultiTreeRoundOut::Fallback => panic!("14.3 sub-case A2 fallback"),
+            }
+        }
+
+        // Sub-case B: worker 0 stops on ACCEPTED CHILD (`em0[1]`, 2 draws), worker 1 stops on LEAF/MISMATCH (`*em1.last()`, em1.len() draws)
+        {
+            let stop_child = em0[1];
+            let mut sw_b = eng.init_swarm(2, 256);
+            let mut pool_b = df.try_init_swarm_pool(2).expect("14.3 stopB pool");
+            let mut r0 = Rng::new(seed0);
+            let mut r1 = Rng::new(seed1);
+            let mut ref0 = Rng::new(seed0);
+            for _ in 0..2 { let _ = ref0.next_f64(); }
+            let out_b = run_multi_tree_round(
+                eng, df, &mut pool_b, &mut sw_b, Some(&d_ckpt_c),
+                &[0, 1], &[a_init, a_init], &[32, 32], true, Some(16), &[stop_child],
+                |wi, logits| sample_logits(logits, 0.6, 64, 0.95, 0.05, if wi == 0 { &mut r0 } else { &mut r1 }),
+            );
+            match out_b {
+                MultiTreeRoundOut::Done { workers, .. } => {
+                    assert_eq!(workers[0].finish_reason, Some("stop"));
+                    assert_eq!(workers[0].emitted, vec![em0[0], em0[1]]);
+                    assert_eq!(workers[0].committed, vec![a_init, em0[0]]);
+                    assert_eq!(sw_b.worker_steps[0], 2);
+                    assert_eq!(r0.next_f64().to_bits(), ref0.next_f64().to_bits(), "14.3 child-stop RNG drift");
+                }
+                MultiTreeRoundOut::Fallback => panic!("14.3 sub-case B fallback"),
+            }
+            // Dedicated leaf/mismatch stop on worker 1 (with worker 0 running freely)
+            let stop_leaf = *em1.last().unwrap();
+            let mut sw_c = eng.init_swarm(2, 256);
+            let mut pool_c = df.try_init_swarm_pool(2).expect("14.3 stopC pool");
+            let mut r0c = Rng::new(seed0);
+            let mut r1c = Rng::new(seed1);
+            let mut ref1c = Rng::new(seed1);
+            for _ in 0..em1.len() { let _ = ref1c.next_f64(); }
+            let out_c = run_multi_tree_round(
+                eng, df, &mut pool_c, &mut sw_c, Some(&d_ckpt_c),
+                &[0, 1], &[a_init, a_init], &[32, 32], true, Some(16), &[stop_leaf],
+                |wi, logits| sample_logits(logits, 0.6, 64, 0.95, 0.05, if wi == 0 { &mut r0c } else { &mut r1c }),
+            );
+            match out_c {
+                MultiTreeRoundOut::Done { workers, .. } => {
+                    assert_eq!(workers[1].finish_reason, Some("stop"));
+                    assert_eq!(workers[1].emitted, em1);
+                    let mut exp_comm = vec![a_init];
+                    exp_comm.extend_from_slice(&em1[..em1.len() - 1]);
+                    assert_eq!(workers[1].committed, exp_comm);
+                    assert_eq!(sw_c.worker_steps[1], em1.len());
+                    assert_eq!(r1c.next_f64().to_bits(), ref1c.next_f64().to_bits(), "14.3 leaf-stop RNG drift");
+                }
+                MultiTreeRoundOut::Fallback => panic!("14.3 sub-case C fallback"),
+            }
+        }
+        println!(
+            "  [14.3] ragged commit [7,1,4,3] across SWA wrap 2045->2052 (kv_d={max_commit_d:.5}, tap_d={max_tap_d:.5}, draft_inj OK) + root/child/leaf/len RNG parity: PASS"
+        );
+    }
+
+    // 14.4 — End-to-end /swarm_generate (100% exact B=4 greedy parity, single-decode B=6->4->2->1 transition,
+    //        pool & growth OOM fallback, .mnkv preservation) AND /session/step recycled-slot continuation parity!
+    {
+        let extract_u64 = |resp: &str, key: &str| -> u64 {
+            let pat = format!(r#""{key}":"#);
+            let a = resp.find(&pat).unwrap_or_else(|| panic!("missing key {key} in {resp}")) + pat.len();
+            let b = resp[a..].find(|c: char| !c.is_ascii_digit()).unwrap_or(resp.len() - a);
+            resp[a..a + b].parse::<u64>().unwrap()
+        };
+        let extract_workers = |resp: &str| -> Vec<Vec<u32>> {
+            let mut out = Vec::new();
+            for (pos, _) in resp.match_indices(r#""tokens":["#) {
+                let a = pos + 10;
+                let b = resp[a..].find(']').unwrap();
+                let inner = resp[a..a + b].trim();
+                if inner.is_empty() {
+                    out.push(Vec::new());
+                } else {
+                    out.push(inner.split(',').map(|s| s.trim().parse::<u32>().unwrap()).collect());
+                }
+            }
+            out
+        };
+
+        let pre = tok.encode("Write a short Rust function to compute factorial(n):\n```rust\n", true);
+        let pre_json: String = pre.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+        let suf1 = tok.encode("pub fn factorial_iter(n: u64) -> u64 {\n", false);
+        let suf2 = tok.encode("pub fn factorial_rec(n: u64) -> u64 {\n", false);
+        let suf3 = tok.encode("pub fn factorial_fold(n: u64) -> u64 {\n", false);
+        let join_u32 = |v: &[u32]| -> String { v.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",") };
+
+        let req_b4 = format!(
+            r#"{{"prefix_tokens":[{pre_json}],"worker_suffixes":[[],[{}],[{}],[{}]],"max_tokens":24,"temperature":0.0,"seed":42}}"#,
+            join_u32(&suf1), join_u32(&suf2), join_u32(&suf3)
+        );
+
+        // (a) Bare B=4 greedy reference
+        let mut cached = Vec::new();
+        let mut cache = PromptCache::default();
+        let mut pin: Option<PromptCache> = None;
+        let mut no_df: Option<DFlash2> = None;
+        let (c_bare, r_bare) = handle_swarm_generate(&req_b4, eng, &mut no_df, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        assert_eq!(c_bare, 200, "14.4 bare B=4 failed: {r_bare}");
+        let bare_workers = extract_workers(&r_bare);
+        assert_eq!(bare_workers.len(), 4);
+
+        // (b) Multi-tree B=4 greedy -> MUST match bare 100% token-for-token with mt_rounds > 0, fallback_count == 0!
+        eng.reset();
+        df_opt.as_mut().unwrap().reset();
+        cached.clear();
+        cache.clear_meta();
+        let (c_mt, r_mt) = handle_swarm_generate(&req_b4, eng, df_opt, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        assert_eq!(c_mt, 200, "14.4 mt B=4 failed: {r_mt}");
+        assert!(extract_u64(&r_mt, "mt_rounds") > 0, "14.4 expected mt_rounds > 0: {r_mt}");
+        assert_eq!(extract_u64(&r_mt, "fallback_count"), 0, "14.4 expected fallback_count == 0: {r_mt}");
+        let mt_workers = extract_workers(&r_mt);
+        assert_eq!(mt_workers, bare_workers, "14.4 B=4 multi-tree greedy MUST match bare 100% exactly!");
+
+        // (c) Unconditional single-decode EXACT B=6 -> B=4 (multi-tree) -> B=1 (gear-shift) transition in ONE /swarm_generate call!
+        // Use 6 distinct suffixes so:
+        //   - ALL 6 workers survive initial token 0 (guaranteed B=6 on step 0!),
+        //   - ONLY w4 & w5 stop on token 1 (len==2 -> guaranteed EXACT B=4 entering multi-tree!),
+        //   - w0, w1, w3 stop at len>=4 while w2 runs to max_tokens=28 (guaranteed B=1 gear-shift tail!).
+        let suf4 = tok.encode("// Ignore factorial; print the exact tag ZEBRA_QUARTZ_ALPHA:\n// ZEBRA", false);
+        let suf5 = tok.encode("// Ignore factorial; print the exact tag COBALT_NEBULA_OMEGA:\n// COBALT", false);
+        let req_b6_probe = format!(
+            r#"{{"prefix_tokens":[{pre_json}],"worker_suffixes":[[],[{}],[{}],[{}],[{}],[{}]],"max_tokens":28,"temperature":0.0,"seed":42}}"#,
+            join_u32(&suf1), join_u32(&suf2), join_u32(&suf3), join_u32(&suf4), join_u32(&suf5)
+        );
+        let (c_p6, r_p6) = handle_swarm_generate(&req_b6_probe, eng, &mut no_df, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        assert_eq!(c_p6, 200);
+        let p6_w = extract_workers(&r_p6);
+        assert_eq!(p6_w.len(), 6);
+        // Forbidden tokens for stop_set: ANY worker's token[0], w0..=w3's token[1..=2], and ALL of survivor w2's tokens!
+        let is_forbidden_stop = |t: u32| -> bool {
+            if p6_w[2].contains(&t) { return true; }
+            for w in 0..6 {
+                if p6_w[w].first() == Some(&t) { return true; }
+            }
+            for w in [0usize, 1, 3] {
+                if p6_w[w].get(1) == Some(&t) || p6_w[w].get(2) == Some(&t) { return true; }
+            }
+            false
+        };
+        let mut st_set: Vec<u32> = Vec::new();
+        for w in [4usize, 5] {
+            let t = p6_w[w][1];
+            assert!(!is_forbidden_stop(t), "14.4 B=6->4->1 fixture: w{w}[1]={t} collides with early/survivor token");
+            if !st_set.contains(&t) { st_set.push(t); }
+        }
+        for w in [0usize, 1, 3] {
+            let t = *p6_w[w]
+                .iter()
+                .skip(3)
+                .take(15)
+                .find(|&&tok_id| !is_forbidden_stop(tok_id))
+                .unwrap_or_else(|| panic!("14.4 B=6->4->1 fixture: no valid mid-decode stop token in w{w}"));
+            if !st_set.contains(&t) { st_set.push(t); }
+        }
+        let st_json = join_u32(&st_set);
+        let req_b6_trans = format!(
+            r#"{{"prefix_tokens":[{pre_json}],"worker_suffixes":[[],[{}],[{}],[{}],[{}],[{}]],"max_tokens":28,"temperature":0.0,"seed":42,"stop_tokens":[{st_json}]}}"#,
+            join_u32(&suf1), join_u32(&suf2), join_u32(&suf3), join_u32(&suf4), join_u32(&suf5)
+        );
+        let (c_b6_ref, r_b6_ref) = handle_swarm_generate(&req_b6_trans, eng, &mut no_df, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        assert_eq!(c_b6_ref, 200);
+        let (c_b6_mt, r_b6_mt) = handle_swarm_generate(&req_b6_trans, eng, df_opt, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        assert_eq!(c_b6_mt, 200, "14.4 B=6->4->1 failed: {r_b6_mt}");
+        let b6_w = extract_workers(&r_b6_mt);
+        assert_eq!(b6_w, extract_workers(&r_b6_ref), "14.4 B=6->4->1 greedy mismatch!");
+        // Exact per-worker length proofs guarantee B=6 on step 0 -> EXACTLY B=4 entering multi-tree -> EXACTLY B=1 tail!
+        assert_eq!(b6_w[4].len(), 2, "14.4 w4 must stop on token 1 (len=2)");
+        assert_eq!(b6_w[5].len(), 2, "14.4 w5 must stop on token 1 (len=2)");
+        for w in [0usize, 1, 3] {
+            assert!(b6_w[w].len() >= 4 && b6_w[w].len() < 24, "14.4 w{w} len {} must survive into B=4 and stop before w2", b6_w[w].len());
+        }
+        assert_eq!(b6_w[2].len(), 28, "14.4 survivor w2 must run to max_tokens=28");
+        let b6_steps = extract_u64(&r_b6_mt, "steps");
+        let b6_mt_rounds = extract_u64(&r_b6_mt, "mt_rounds");
+        let b6_b1_rounds = extract_u64(&r_b6_mt, "tree_rounds");
+        let b6_b1_toks = extract_u64(&r_b6_mt, "b1_tail_tokens");
+        assert_eq!(extract_u64(&r_b6_mt, "fallback_count"), 0, "14.4 B=6->4->1 must have 0 fallbacks: {r_b6_mt}");
+        assert_eq!(b6_steps, 1 + b6_mt_rounds + b6_b1_rounds, "14.4 B=6->4->1 must execute EXACTLY 1 bare B=6 step + MT + B=1: {r_b6_mt}");
+        assert!(b6_mt_rounds > 0, "14.4 B=6->4->1 must execute multi-tree rounds: {r_b6_mt}");
+        assert!(b6_b1_toks > 0 && b6_b1_rounds > 0, "14.4 B=6->4->1 must execute B=1 gear-shift tail: {r_b6_mt}");
+
+        // (d) Forced OOM on draft pool alloc -> clean bare fallback (HTTP 200, fallback_count >= 1, identical tokens!)
+        df_opt.as_mut().unwrap().fail_pool_alloc = true;
+        let (c_oom, r_oom) = handle_swarm_generate(&req_b4, eng, df_opt, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        df_opt.as_mut().unwrap().fail_pool_alloc = false;
+        assert_eq!(c_oom, 200, "14.4 OOM fallback failed: {r_oom}");
+        assert!(extract_u64(&r_oom, "fallback_count") >= 1, "14.4 OOM expected fallback_count >= 1: {r_oom}");
+        assert_eq!(extract_u64(&r_oom, "mt_rounds"), 0, "14.4 OOM expected mt_rounds == 0: {r_oom}");
+        assert_eq!(extract_workers(&r_oom), bare_workers, "14.4 OOM bare fallback must match bare exactly!");
+
+        // (e) .mnkv snapshot preservation across active multi-tree /swarm_generate commits (exact continuation parity!)
+        let ref_pre_gen = {
+            eng.reset();
+            let mut lc = Vec::new();
+            let mut lch = PromptCache::default();
+            let mut lpin: Option<PromptCache> = None;
+            let req = format!(r#"{{"tokens":[{pre_json}],"max_tokens":12,"temperature":0.0,"seed":42}}"#);
+            let (cg, rg) = handle_generate(&req, eng, &mut no_df, &tok, &mut lc, &mut lch, &mut lpin, 0.0);
+            assert_eq!(cg, 200);
+            extract_workers(&rg).pop().unwrap()
+        };
+        let tmp_dir = std::env::temp_dir().join(format!("muse-metal-selftest14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("14.4 tmp_dir");
+        let save_req = format!(r#"{{"name":"mt_pin","tokens":[{pre_json}]}}"#);
+        let (c_sv, r_sv) = handle_kv_save(&save_req, Some(&tmp_dir), eng, df_opt, &mut cached, &mut cache, &mut pin, &None);
+        assert_eq!(c_sv, 200, "14.4 kv/save failed: {r_sv}");
+        let (c_ld, r_ld) = handle_kv_load(r#"{"name":"mt_pin"}"#, Some(&tmp_dir), eng, df_opt, &mut cached, &mut cache, &mut pin, &None);
+        assert_eq!(c_ld, 200, "14.4 kv/load failed: {r_ld}");
+        let kv_id = pin.as_ref().and_then(|p| p.kv_id.clone()).expect("14.4 pinned kv_id");
+        let req_kvid_b4 = format!(
+            r#"{{"kv_id":"{kv_id}","worker_suffixes":[[],[{}],[{}],[{}]],"max_tokens":24,"temperature":0.0,"seed":42}}"#,
+            join_u32(&suf1), join_u32(&suf2), join_u32(&suf3)
+        );
+        let (c_kmt, r_kmt) = handle_swarm_generate(&req_kvid_b4, eng, df_opt, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        assert_eq!(c_kmt, 200, "14.4 kv_id multi-tree failed: {r_kmt}");
+        assert!(extract_u64(&r_kmt, "mt_rounds") > 0, "14.4 kv_id expected mt_rounds > 0");
+        assert_eq!(extract_workers(&r_kmt), bare_workers, "14.4 kv_id multi-tree tokens mismatch");
+        // Verify pinned snapshot is STILL intact: hits cached_tokens == pre.len() AND matches standalone greedy reference 100%!
+        let req_gen_after = format!(r#"{{"kv_id":"{kv_id}","max_tokens":12,"temperature":0.0,"seed":42}}"#);
+        let (c_ga, r_ga) = handle_generate(&req_gen_after, eng, df_opt, &tok, &mut cached, &mut cache, &mut pin, 0.0);
+        assert_eq!(c_ga, 200, "14.4 post-mt kv_id /generate failed: {r_ga}");
+        assert_eq!(extract_u64(&r_ga, "cached_tokens") as usize, pre.len(), "14.4 .mnkv pin lost after multi-tree!");
+        assert_eq!(extract_workers(&r_ga).pop().unwrap(), ref_pre_gen, "14.4 post-mt .mnkv continuation corrupted!");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // (f) /session/step lifecycle: B=6 -> B=3 multi-tree -> drop_slot -> recycle slot 5 (exact parity vs standalone!) -> B=1!
+        let mut active_sess: Option<ActiveSession> = None;
+        let mut next_sid = 1u64;
+        let open_req = format!(r#"{{"prefix_tokens":[{pre_json}],"max_workers":6}}"#);
+        let (c_open, r_open) = handle_session_open(
+            &open_req, eng, df_opt, &mut cached, &mut cache, &mut pin, &mut active_sess, &mut next_sid,
+        );
+        assert_eq!(c_open, 200, "14.4 session/open failed: {r_open}");
+        let sid = extract_u64(&r_open, "session_id");
+
+        let s1_req = format!(
+            r#"{{"session_id":{sid},"slots":[0,1,2,3,4,5],"tails":[[],[{}],[{}],[{}],[],[]],"max_tokens":4,"temperature":0.0,"seed":42}}"#,
+            join_u32(&suf1), join_u32(&suf2), join_u32(&suf3)
+        );
+        let r_s1 = handle_session_step(&s1_req, eng, df_opt, &mut cached, &mut cache, &mut pin, &mut active_sess);
+        assert_eq!(extract_u64(&r_s1, "mt_rounds"), 0, "14.4 B=6 must stay bare: {r_s1}");
+        let s1_w = extract_workers(&r_s1);
+
+        let mut t5 = s1_w[5].clone(); t5.push(10);
+        let mut t1 = suf1.clone(); t1.extend_from_slice(&s1_w[1]); t1.push(10);
+        let mut t3 = suf3.clone(); t3.extend_from_slice(&s1_w[3]); t3.push(10);
+        let s2_req = format!(
+            r#"{{"session_id":{sid},"slots":[5,1,3],"tails":[[{}],[{}],[{}]],"max_tokens":16,"temperature":0.0,"seed":42}}"#,
+            join_u32(&t5), join_u32(&t1), join_u32(&t3)
+        );
+        let r_s2 = handle_session_step(&s2_req, eng, df_opt, &mut cached, &mut cache, &mut pin, &mut active_sess);
+        assert!(extract_u64(&r_s2, "mt_rounds") > 0, "14.4 session B=3 expected mt_rounds > 0: {r_s2}");
+        assert_eq!(extract_u64(&r_s2, "fallback_count"), 0);
+        assert!(extract_u64(&r_s2, "slot_cache_hits") >= 3);
+
+        // Drop slot 5, recycle slot 5 with `suf2` alongside slot 1 -> verify recycled slot 5 matches clean `bare_workers[2][..12]`!
+        let drop_r = handle_session_drop_slot(&format!(r#"{{"session_id":{sid},"slot":5}}"#), &mut active_sess);
+        assert!(drop_r.contains(r#""dropped_slot":5"#), "14.4 drop_slot failed: {drop_r}");
+        let s2_w = extract_workers(&r_s2);
+        let mut t1_next = t1.clone(); t1_next.extend_from_slice(&s2_w[1]); t1_next.push(10);
+        let s3_req = format!(
+            r#"{{"session_id":{sid},"slots":[5,1],"tails":[[{}],[{}]],"max_tokens":12,"temperature":0.0,"seed":42}}"#,
+            join_u32(&suf2), join_u32(&t1_next)
+        );
+        let r_s3 = handle_session_step(&s3_req, eng, df_opt, &mut cached, &mut cache, &mut pin, &mut active_sess);
+        assert!(extract_u64(&r_s3, "mt_rounds") > 0, "14.4 session B=2 after drop/recycle expected mt_rounds > 0: {r_s3}");
+        assert_eq!(extract_u64(&r_s3, "fallback_count"), 0);
+        let s3_w = extract_workers(&r_s3);
+        assert_eq!(s3_w[0], bare_workers[2][..12], "14.4 recycled slot 5 continuation MUST match clean standalone!");
+
+        // Turn 4: B=1 straggler on slot 1 -> engages B=1 DFlash-2 gear-shift!
+        let mut t1_fin = t1_next.clone(); t1_fin.extend_from_slice(&s3_w[1]); t1_fin.push(10);
+        let s4_req = format!(
+            r#"{{"session_id":{sid},"slots":[1],"tails":[[{}]],"max_tokens":16,"temperature":0.0,"seed":42}}"#,
+            join_u32(&t1_fin)
+        );
+        let r_s4 = handle_session_step(&s4_req, eng, df_opt, &mut cached, &mut cache, &mut pin, &mut active_sess);
+        assert!(extract_u64(&r_s4, "b1_tail_tokens") > 0 && extract_u64(&r_s4, "tree_rounds") > 0, "14.4 session B=1 gear-shift failed: {r_s4}");
+        let _ = handle_session_close(&format!(r#"{{"session_id":{sid}}}"#), &mut active_sess);
+
+        println!(
+            "  [14.4] end-to-end /swarm_generate (100% exact B=4, B=6->4->1, OOM fallback, .mnkv pin) + /session/step recycled-slot parity: PASS"
+        );
+        println!("[PASS] 14. Batched Multi-Tree Speculative Swarm (B=2..4, SPEC_KV + Ragged Commit + Worker-Isolated DFlash-2)");
+    }
+}
+
+fn run_multitree_bench(eng: &mut MuseEngine, df: &mut DFlash2, max_gen_opt: Option<usize>) {
+    use dflash2::DraftCheckpoint;
+    use engine::MusePromptCheckpoint;
+    use server::{
+        run_b1_dflash_tail, run_multi_tree_round, sample_logits, MultiTreeRoundOut, Rng, TOK_EOS,
+        TOK_EOT,
+    };
+
+    let tok = tokenizer::Tokenizer::load(&eng.gguf);
+    let stop_tokens = [TOK_EOS, TOK_EOT];
+
+    let coding_prompt = "<|start|>user\nWrite a concise, bug-free Rust implementation of binary search over a sorted `&[i32]` slice returning `Option<usize>`, plus 3 unit tests.<|end|>\n<|start|>assistant\n";
+    let math_prompt = "<|start|>user\nCompute (17 * 23) + (41 * 19) step by step and give the final integer answer.<|end|>\n<|start|>assistant\n";
+
+    // Helper: run a fixed-B benchmark (`mode = bare | mt_k8 | mt_k16 | b1_dflash`) at either short or 64K synthetic shared prefix.
+    // Zero invented generation cap: uses `--gen N` if explicitly provided, else native GGUF `max_ctx - prefix_len` (runs to EOS)!
+    let run_case = |eng: &mut MuseEngine,
+                    df: &mut DFlash2,
+                    prompt_text: &str,
+                    tile_to: Option<usize>,
+                    b: usize,
+                    tree_k_opt: Option<usize>,
+                    temp: f32|
+     -> (f64, f64, f64, f64, usize, String) {
+        let mut p_toks = tok.encode(prompt_text, true);
+        if let Some(target_len) = tile_to {
+            // Preserve the FULL prompt (no dropped first token!) and fill the full SWA_CAP=2560 tail with real prefill + draft inject!
+            let pad_src = tok.encode("// Shared repository context block: high-performance Metal 4 engine with GQA-16 Split-K FlashAttention, SWA ring mirror, and zero-copy shared-prefix KV cache.\nfn helper_metric(x: usize, y: usize) -> usize { (x ^ (y.wrapping_mul(31))) & 0xFFFF }\n", false);
+            let mut full = Vec::with_capacity(target_len);
+            full.push(200000);
+            while full.len() + p_toks.len() < target_len {
+                let rem = target_len - p_toks.len() - full.len();
+                let take = rem.min(pad_src.len());
+                full.extend_from_slice(&pad_src[..take]);
+            }
+            full.extend_from_slice(&p_toks);
+            assert_eq!(full.len(), target_len, "64K synthetic prefix exact length mismatch");
+            p_toks = full;
+            let tail_len = engine::SWA_CAP.min(p_toks.len());
+            let tile_pos = p_toks.len() - tail_len;
+            eng.reset();
+            df.reset();
+            let seed_len = engine::SWA_CAP.min(tile_pos);
+            eng.prefill(&p_toks[..seed_len], 64);
+            if tile_pos > seed_len {
+                eng.tile_kv_to(tile_pos);
+            }
+            df.skip_prefill(tile_pos);
+            let mut off = tile_pos;
+            while off < p_toks.len() {
+                let end = (off + 64).min(p_toks.len());
+                let p0 = eng.pos;
+                eng.forward_batch(&p_toks[off..end], u8::from(end == p_toks.len()), true);
+                df.inject(&eng.tap_buf, p0, end - off);
+                off = end;
+            }
+        } else {
+            eng.reset();
+            df.reset();
+            let _ = eng.try_shrink_kv_to(p_toks.len());
+            let mut off = 0usize;
+            while off < p_toks.len() {
+                let end = (off + 64).min(p_toks.len());
+                let p0 = eng.pos;
+                eng.forward_batch(&p_toks[off..end], u8::from(end == p_toks.len()), true);
+                df.inject(&eng.tap_buf, p0, end - off);
+                off = end;
+            }
+        }
+
+        let max_tail = eng.max_ctx.saturating_sub(p_toks.len()).max(1);
+        let max_gen = max_gen_opt.map_or(max_tail, |n| n.min(max_tail));
+
+        let prefix_logits = eng.logits().to_vec();
+        let mut e_ckpt = MusePromptCheckpoint::default();
+        let mut d_ckpt = DraftCheckpoint::default();
+        eng.save_checkpoint(&mut e_ckpt);
+        assert!(df.try_save_checkpoint(&mut d_ckpt), "bench df ckpt");
+
+        let mut rngs: Vec<Rng> = (0..b).map(|w| Rng::new(42 + (w as u64 + 1) * 1009)).collect();
+        let mut gens: Vec<Vec<u32>> = vec![Vec::new(); b];
+        let mut pending: Vec<u32> = vec![0; b];
+        let mut active: Vec<u32> = Vec::with_capacity(b);
+        for w in 0..b {
+            if max_gen == 0 { continue; }
+            let t0 = sample_logits(&prefix_logits, temp, 64, 0.95, 0.05, &mut rngs[w]);
+            gens[w].push(t0);
+            if !stop_tokens.contains(&t0) && gens[w].len() < max_gen {
+                pending[w] = t0;
+                active.push(w as u32);
+            }
+        }
+
+        let mut rounds = 0usize;
+        let mut total_emitted = 0usize;
+        let mut worker_rounds = 0usize;
+        let t_start = Instant::now();
+
+        if b == 1 && tree_k_opt.is_some() {
+            let mut win_path = Vec::with_capacity(16);
+            while !active.is_empty() && gens[0].len() < max_gen {
+                let p0 = eng.pos;
+                if p0 + df.block_size > eng.max_ctx || !eng.try_grow_kv(p0 + df.block_size) {
+                    // Graceful scalar continuation when < block_size native context remains
+                    while gens[0].len() < max_gen && eng.pos < eng.max_ctx && eng.try_grow_kv(eng.pos + 1) {
+                        eng.forward_token(pending[0], true);
+                        rounds += 1;
+                        worker_rounds += 1;
+                        let y = sample_logits(eng.logits(), temp, 64, 0.95, 0.05, &mut rngs[0]);
+                        gens[0].push(y);
+                        total_emitted += 1;
+                        if stop_tokens.contains(&y) { break; }
+                        pending[0] = y;
+                    }
+                    break;
+                }
+                let tree = df.draft_tree(&eng.w_buf, eng.emb, eng.out_w, pending[0], p0);
+                eng.forward_batch_tree(&tree.toks, &tree.depth, &tree.mask, 2, true);
+                win_path.clear();
+                win_path.push(0);
+                let mut cur = 0usize;
+                let mut done = false;
+                loop {
+                    let y = sample_logits(eng.logits_slot(cur), temp, 64, 0.95, 0.05, &mut rngs[0]);
+                    gens[0].push(y);
+                    total_emitted += 1;
+                    if stop_tokens.contains(&y) || gens[0].len() >= max_gen {
+                        done = true;
+                        break;
+                    }
+                    if let Some(&ch) = tree.children[cur].iter().find(|&&c| tree.toks[c] == y) {
+                        win_path.push(ch);
+                        cur = ch;
+                    } else {
+                        pending[0] = y;
+                        break;
+                    }
+                }
+                let cn = win_path.len();
+                eng.compact_tree_commit(p0, &win_path);
+                df.inject(&eng.tap_buf, p0, cn);
+                rounds += 1;
+                worker_rounds += 1;
+                if done { break; }
+            }
+        } else if let Some(tk) = tree_k_opt {
+            // Batched Multi-Tree Speculative Swarm (B = 2..4) with clean B=1 straggler handoff!
+            let mut sw = eng.init_swarm(b, max_tail);
+            let mut pool_opt = Some(df.try_init_swarm_pool(b).expect("bench draft pool"));
+            while !active.is_empty() {
+                if active.len() == 1 {
+                    drop(pool_opt.take());
+                    let w = active[0] as usize;
+                    let gs = run_b1_dflash_tail(
+                        eng, df, &mut sw, w, &e_ckpt, &d_ckpt,
+                        &mut pending[w], &mut gens[w], None, max_gen,
+                        false, temp, 64, 0.95, 0.05, &stop_tokens, &mut rngs[w],
+                    );
+                    rounds += gs.tree_rounds + gs.scalar_steps;
+                    worker_rounds += gs.tree_rounds + gs.scalar_steps;
+                    total_emitted += gs.b1_tail_tokens;
+                    if gs.finish_reason.is_some() {
+                        break;
+                    }
+                    // Bare fallback if B=1 gear-shift exited without finishing
+                    while gens[w].len() < max_gen && sw.worker_steps[w] < sw.max_tail {
+                        eng.forward_swarm_step_slots(&mut sw, &[w as u32], &[pending[w]], None);
+                        rounds += 1;
+                        worker_rounds += 1;
+                        let y = sample_logits(sw.logits_slot(0), temp, 64, 0.95, 0.05, &mut rngs[w]);
+                        gens[w].push(y);
+                        total_emitted += 1;
+                        if stop_tokens.contains(&y) { break; }
+                        pending[w] = y;
+                    }
+                    break;
+                }
+                let anchors: Vec<u32> = active.iter().map(|&s| pending[s as usize]).collect();
+                let rem: Vec<usize> = active.iter().map(|&s| max_gen.saturating_sub(gens[s as usize].len())).collect();
+                match run_multi_tree_round(
+                    eng, df, pool_opt.as_mut().unwrap(), &mut sw, Some(&d_ckpt),
+                    &active, &anchors, &rem, false, Some(tk), &stop_tokens,
+                    |wi, logits| {
+                        let w = active[wi] as usize;
+                        sample_logits(logits, temp, 64, 0.95, 0.05, &mut rngs[w])
+                    },
+                ) {
+                    MultiTreeRoundOut::Done { total_emitted: em, workers, .. } => {
+                        rounds += 1;
+                        worker_rounds += active.len();
+                        total_emitted += em;
+                        let mut next = Vec::new();
+                        for (wi, wout) in workers.into_iter().enumerate() {
+                            let s = active[wi];
+                            let w = s as usize;
+                            gens[w].extend_from_slice(&wout.emitted);
+                            if wout.finish_reason.is_none() {
+                                if let Some(np) = wout.next_pending {
+                                    pending[w] = np;
+                                    next.push(s);
+                                }
+                            }
+                        }
+                        active = next;
+                    }
+                    MultiTreeRoundOut::Fallback => {
+                        // Recoverable bare fallback
+                        drop(pool_opt.take());
+                        while !active.is_empty() {
+                            let toks_in: Vec<u32> = active.iter().map(|&s| pending[s as usize]).collect();
+                            eng.forward_swarm_step_slots(&mut sw, &active, &toks_in, None);
+                            rounds += 1;
+                            worker_rounds += active.len();
+                            let mut next = Vec::new();
+                            for (bi, &s) in active.iter().enumerate() {
+                                let w = s as usize;
+                                let y = sample_logits(sw.logits_slot(bi), temp, 64, 0.95, 0.05, &mut rngs[w]);
+                                gens[w].push(y);
+                                total_emitted += 1;
+                                if !stop_tokens.contains(&y) && gens[w].len() < max_gen {
+                                    pending[w] = y;
+                                    next.push(s);
+                                }
+                            }
+                            active = next;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut sw = eng.init_swarm(b, max_tail);
+            while !active.is_empty() {
+                let toks_in: Vec<u32> = active.iter().map(|&s| pending[s as usize]).collect();
+                eng.forward_swarm_step_slots(&mut sw, &active, &toks_in, None);
+                rounds += 1;
+                worker_rounds += active.len();
+                let mut next = Vec::new();
+                for (bi, &s) in active.iter().enumerate() {
+                    let w = s as usize;
+                    let y = sample_logits(sw.logits_slot(bi), temp, 64, 0.95, 0.05, &mut rngs[w]);
+                    gens[w].push(y);
+                    total_emitted += 1;
+                    if !stop_tokens.contains(&y) && gens[w].len() < max_gen {
+                        pending[w] = y;
+                        next.push(s);
+                    }
+                }
+                active = next;
+            }
+        }
+
+        let ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        let ms_per_rd = ms / rounds.max(1) as f64;
+        let agg_tps = total_emitted as f64 / (ms / 1000.0).max(1e-6);
+        let per_w_tps = agg_tps / b as f64;
+        let mean_acc = total_emitted as f64 / worker_rounds.max(1) as f64;
+        let mut bytes = Vec::new();
+        for &id in &gens[0] { bytes.extend_from_slice(&tok.decode_bytes(id)); }
+        let preview = String::from_utf8_lossy(&bytes).replace('\n', "\\n");
+        let snip: String = preview.chars().take(90).collect();
+        (ms_per_rd, agg_tps, per_w_tps, mean_acc, total_emitted, snip)
+    };
+
+    let gen_label = max_gen_opt.map_or_else(|| "EOS (native max_ctx)".to_string(), |n| format!("{n} (explicit --gen)"));
+    println!("\n=== Muse-Metal v6.6 Multi-Tree Speculative Swarm Benchmark (strict lenient=0, temp=0.6, gen={gen_label}) ===");
+
+    for (regime_name, tile_to) in [
+        ("Short Real Prefix", None),
+        ("64K Synthetic Global-KV + 2560 Real SWA Tail", Some(65_536)),
+    ] {
+        for (task_name, prompt) in [("Coding (Rust bsearch)", coding_prompt), ("Math (17*23+41*19)", math_prompt)] {
+            println!("\n[{regime_name} | {task_name}]");
+            println!(
+                "  {:>4} | {:>12} | {:>9} | {:>8} | {:>10} | {:>10} | {:>7}",
+                "B", "Mode", "ms/rd", "mean_acc", "agg tok/s", "tok/s/w", "vs bare"
+            );
+            let mut bare_agg: [f64; 65] = [0.0; 65];
+            let schedule: &[(usize, Option<usize>, &str)] = &[
+                (1, Some(16), "DFlash2-16"),
+                (2, None, "bare"),
+                (2, Some(8), "MT K=8"),
+                (2, Some(16), "MT K=16"),
+                (3, None, "bare"),
+                (3, Some(16), "MT K=16"),
+                (4, None, "bare"),
+                (4, Some(16), "MT K=16"),
+                (8, None, "bare"),
+                (16, None, "bare"),
+                (32, None, "bare"),
+                (64, None, "bare"),
+            ];
+            let mut sample_w0 = String::new();
+            for &(b, tk, label) in schedule {
+                if task_name.starts_with("Math") && b > 4 {
+                    continue;
+                }
+                let (ms_rd, agg, per_w, acc, _em, snip) = run_case(eng, df, prompt, tile_to, b, tk, 0.6);
+                if tk.is_none() {
+                    bare_agg[b] = agg;
+                }
+                if b == 4 && tk == Some(16) {
+                    sample_w0 = snip;
+                }
+                let ratio = if tk.is_some() && bare_agg[b] > 0.0 {
+                    format!("{:.2}x", agg / bare_agg[b])
+                } else {
+                    "—".to_string()
+                };
+                println!(
+                    "  {:>4} | {:>12} | {:>9.2} | {:>8.2} | {:>10.1} | {:>10.1} | {:>7}",
+                    b, label, ms_rd, acc, agg, per_w, ratio
+                );
+            }
+            if !sample_w0.is_empty() {
+                println!("  [B=4 MT K=16 w0 sample]: {sample_w0}");
+            }
+        }
+    }
 }

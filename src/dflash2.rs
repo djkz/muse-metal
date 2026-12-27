@@ -21,30 +21,65 @@ const DF_KERNELS: &[&str] = &[
     "k_df_gemm_q8_0",
     "k_df_gemm_q4k",
     "k_df_gemm_bf16",
+    "k_df_gemm64_q8_0",
+    "k_df_gemm64_q4k",
+    "k_df_gemm64_bf16",
     "k_df_gemm_tap_q8_0",
     "k_df_gemm_tap_q4k",
     "k_df_gemm_tap_bf16",
+    "k_df_gemm_tap64_q8_0",
+    "k_df_gemm_tap64_q4k",
+    "k_df_gemm_tap64_bf16",
     "k_df_conv",
     "k_df_inject_kv",
+    "k_df_inject_kv_batch",
     "k_df_qk_rope",
+    "k_df_qk_rope_batch",
     "k_df_sdpa",
     "k_df_sdpa_splitk",
     "k_df_sdpa_reduce",
+    "k_df_sdpa_splitk_batch",
+    "k_df_sdpa_reduce_batch",
     "k_df_swiglu",
     "k_df_lm_head_q8_0",
     "k_df_lm_head_q4k",
     "k_df_lm_head_bf16",
+    "k_df_lm_head64_q8_0",
+    "k_df_lm_head64_q4k",
+    "k_df_lm_head64_bf16",
     "k_df_softcap",
     "k_df_topk",
 ];
 
 #[repr(C)] struct DfEmbedArgs { emb_lo: u32, emb_hi: u32, row_bytes: u32, ty: u32, out_off: u32, e: u32 }
-#[repr(C)] struct DfNormArgs { in_off: u32, out_off: u32, half_off: u32, w_off: u32, n: u32, out_mode: u32, eps: f32 }
+#[repr(C)] struct DfNormArgs { in_off: u32, out_off: u32, half_off: u32, w_off: u32, n: u32, out_mode: u32, src_stride: u32, dst_per_w: u32, eps: f32 }
 #[repr(C)] struct DfGemmArgs { w_lo: u32, w_hi: u32, row_bytes: u32, ty: u32, in_off: u32, out_off: u32, rows: u32, cols: u32, m_total: u32 }
-#[repr(C)] struct DfConvArgs { in_off: u32, dyn_off: u32, out_off: u32, res_off: u32, base_off: u32, e: u32, m_tokens: u32, group_size: u32, kernel_sz: u32, side: u32, add_res: u32 }
+#[repr(C)] struct DfConvArgs { in_off: u32, dyn_off: u32, out_off: u32, res_off: u32, base_off: u32, e: u32, m_tokens: u32, group_size: u32, kernel_sz: u32, side: u32, add_res: u32, block_len: u32 }
 #[repr(C)] struct DfInjectKvArgs { k_off: u32, v_off: u32, kn_off: u32, kv_off_lo: u32, kv_off_hi: u32, kv_cap: u32, pos0: u32, nkv: u32, hd: u32, rope_theta: f32, eps: f32 }
+#[repr(C)] struct DfInjectBatchArgs {
+    k_off: u32, v_off: u32, kn_off: u32, kv_off_lo: u32, kv_off_hi: u32,
+    worker_stride_lo: u32, worker_stride_hi: u32,
+    kv_cap: u32, nkv: u32, hd: u32, rope_theta: f32, eps: f32,
+    row_slots: [u32; 64],
+    row_pos: [u32; 64],
+}
 #[repr(C)] struct DfQkRopeArgs { q_off: u32, k_off: u32, qn_off: u32, kn_off: u32, pos0: u32, nh: u32, nkv: u32, hd: u32, rope_theta: f32, eps: f32 }
+#[repr(C)] struct DfQkRopeBatchArgs {
+    q_off: u32, k_off: u32, qn_off: u32, kn_off: u32,
+    b_len: u32, nh: u32, nkv: u32, hd: u32, rope_theta: f32, eps: f32,
+    worker_pos0: [u32; 8],
+}
 #[repr(C)] struct DfSdpaArgs { q_off: u32, k_off: u32, v_off: u32, out_off: u32, scratch_off: u32, kv_off_lo: u32, kv_off_hi: u32, kv_cap: u32, swa: u32, pos0: u32, b_len: u32, nh: u32, nkv: u32, hd: u32, causal: u32, min_valid_pos: u32, scale: f32 }
+#[repr(C)] struct DfSdpaBatchArgs {
+    q_off: u32, k_off: u32, v_off: u32, out_off: u32, scratch_off: u32,
+    kv_off_lo: u32, kv_off_hi: u32,
+    worker_stride_lo: u32, worker_stride_hi: u32,
+    kv_cap: u32, swa: u32, b_len: u32, n_workers: u32, nh: u32, nkv: u32, hd: u32, causal: u32,
+    scale: f32,
+    worker_slots: [u32; 8],
+    worker_pos0: [u32; 8],
+    worker_min_valid: [u32; 8],
+}
 #[repr(C)] struct DfSwigluArgs { gate_off: u32, up_off: u32, out_off: u32, n: u32 }
 #[repr(C)] struct DfLmHeadArgs { w_lo: u32, w_hi: u32, row_bytes: u32, ty: u32, in_off: u32, rows: u32, cols: u32, m_out: u32, logit_scale: f32, softcap: f32 }
 #[repr(C)] struct DfSoftcapArgs { n: u32, logit_scale: f32, softcap: f32 }
@@ -120,19 +155,32 @@ pub struct DFlash2 {
     p_gemm_q8: Pso,
     p_gemm_q4k: Pso,
     p_gemm_bf16: Pso,
+    p_gemm64_q8: Pso,
+    p_gemm64_q4k: Pso,
+    p_gemm64_bf16: Pso,
     p_tap_q8: Pso,
     p_tap_q4k: Pso,
     p_tap_bf16: Pso,
+    p_tap64_q8: Pso,
+    p_tap64_q4k: Pso,
+    p_tap64_bf16: Pso,
     p_conv: Pso,
     p_inject_kv: Pso,
+    p_inject_kv_batch: Pso,
     p_qk_rope: Pso,
+    p_qk_rope_batch: Pso,
     p_sdpa: Pso,
     p_sdpa_splitk: Pso,
     p_sdpa_reduce: Pso,
+    p_sdpa_splitk_batch: Pso,
+    p_sdpa_reduce_batch: Pso,
     p_swiglu: Pso,
     p_lm_q8: Pso,
     p_lm_q4k: Pso,
     p_lm_bf16: Pso,
+    p_lm64_q8: Pso,
+    p_lm64_q4k: Pso,
+    p_lm64_bf16: Pso,
     p_softcap: Pso,
     p_topk: Pso,
 
@@ -170,6 +218,7 @@ pub struct DFlash2 {
     pub injected_pos: usize,
     max_written_pos: usize,
     min_valid_pos: usize,
+    pub(crate) fail_pool_alloc: bool,
     pub(crate) draft_sha256: Option<[u8; 32]>,
 }
 
@@ -206,7 +255,57 @@ impl DraftCheckpoint {
     }
 }
 
+/// Lazily allocated multi-worker DFlash-2 draft KV pool (up to 4 physical lanes × 50 MiB SWA rings
+/// + 60-row draft logits/topk + 64-row target verify logits = ~295 MiB fixed regardless of `max_workers`!).
+pub struct DraftSwarmPool {
+    pub kv_buf: Buf,
+    pub logits_buf: Buf,
+    pub verify_logits_buf: Buf,
+    pub topk_ids_buf: Buf,
+    pub topk_vals_buf: Buf,
+    pub worker_stride_halves: u64,
+    pub worker_kv_bytes: usize,
+    pub max_slots: usize,
+    pub max_pred_rows: usize,
+    pub n_vocab: usize,
+    pub lane_owner: Vec<Option<usize>>,
+    pub injected_pos: Vec<usize>,
+    pub max_written_pos: Vec<usize>,
+    pub min_valid_pos: Vec<usize>,
+    pub seeded: Vec<bool>,
+}
+impl DraftSwarmPool {
+    pub fn verify_logits_row(&self, row: usize) -> &[f32] {
+        assert!(row < 64, "verify_logits_row({row}) out of 0..64");
+        unsafe {
+            let base = (self.verify_logits_buf.contents().as_ptr() as *const f32).add(row * self.n_vocab);
+            std::slice::from_raw_parts(base, self.n_vocab)
+        }
+    }
+    pub fn invalidate_slot(&mut self, swarm_slot: usize) {
+        for l in 0..self.max_slots {
+            if self.lane_owner[l] == Some(swarm_slot) {
+                self.lane_owner[l] = None;
+                self.seeded[l] = false;
+                self.injected_pos[l] = 0;
+                self.max_written_pos[l] = 0;
+                self.min_valid_pos[l] = 0;
+            }
+        }
+    }
+    pub fn invalidate_all(&mut self) {
+        for l in 0..self.max_slots {
+            self.lane_owner[l] = None;
+            self.seeded[l] = false;
+            self.injected_pos[l] = 0;
+            self.max_written_pos[l] = 0;
+            self.min_valid_pos[l] = 0;
+        }
+    }
+}
+
 /// 16-node dynamic speculative tree built from ONE Pass-1 DFlash-2 forward pass.
+#[derive(Clone, Debug)]
 pub struct DraftTree {
     pub toks: Vec<u32>,
     pub depth: [u32; 16],
@@ -328,7 +427,7 @@ impl DFlash2 {
         let half_buf = gate + (mb * selector_rank) as u32;
         let half_floats = (mb * e.max(ff).max(q_dim)).div_ceil(2) as u32;
         let sdpa_scratch = (half_buf + half_floats + 3) & !3; // 16-byte aligned for float4
-        let sdpa_scratch_floats = (block_size * nh * 8 * 132) as u32;
+        let sdpa_scratch_floats = (mb * nh * 8 * 132) as u32;
         let total_floats = (sdpa_scratch + sdpa_scratch_floats) as usize;
         let arena = Arena { h, norm, dyn_c, conv, q, k, v, sdpa, tmp, ffg, ffu, gate, half_buf, sdpa_scratch, total_floats };
 
@@ -343,7 +442,7 @@ impl DFlash2 {
         let kv_buf = gpu.buffer(kv_bytes);
         let n_draft = block_size - 1;
         let logits_buf = gpu.buffer(n_draft * target_n_vocab * 4);
-        let toks_buf = gpu.buffer(block_size * 4);
+        let toks_buf = gpu.buffer(mb * 4);
         let topk_ids_buf = gpu.buffer(n_draft * selector_top_k * 4);
         let topk_vals_buf = gpu.buffer(n_draft * selector_top_k * 4);
         gpu.set_resident(&[&w_buf, &pb_buf, &a_buf, &kv_buf, &logits_buf, &toks_buf, &topk_ids_buf, &topk_vals_buf]);
@@ -353,19 +452,32 @@ impl DFlash2 {
         let p_gemm_q8 = gpu.pso("k_df_gemm_q8_0");
         let p_gemm_q4k = gpu.pso("k_df_gemm_q4k");
         let p_gemm_bf16 = gpu.pso("k_df_gemm_bf16");
+        let p_gemm64_q8 = gpu.pso("k_df_gemm64_q8_0");
+        let p_gemm64_q4k = gpu.pso("k_df_gemm64_q4k");
+        let p_gemm64_bf16 = gpu.pso("k_df_gemm64_bf16");
         let p_tap_q8 = gpu.pso("k_df_gemm_tap_q8_0");
         let p_tap_q4k = gpu.pso("k_df_gemm_tap_q4k");
         let p_tap_bf16 = gpu.pso("k_df_gemm_tap_bf16");
+        let p_tap64_q8 = gpu.pso("k_df_gemm_tap64_q8_0");
+        let p_tap64_q4k = gpu.pso("k_df_gemm_tap64_q4k");
+        let p_tap64_bf16 = gpu.pso("k_df_gemm_tap64_bf16");
         let p_conv = gpu.pso("k_df_conv");
         let p_inject_kv = gpu.pso("k_df_inject_kv");
+        let p_inject_kv_batch = gpu.pso("k_df_inject_kv_batch");
         let p_qk_rope = gpu.pso("k_df_qk_rope");
+        let p_qk_rope_batch = gpu.pso("k_df_qk_rope_batch");
         let p_sdpa = gpu.pso("k_df_sdpa");
         let p_sdpa_splitk = gpu.pso("k_df_sdpa_splitk");
         let p_sdpa_reduce = gpu.pso("k_df_sdpa_reduce");
+        let p_sdpa_splitk_batch = gpu.pso("k_df_sdpa_splitk_batch");
+        let p_sdpa_reduce_batch = gpu.pso("k_df_sdpa_reduce_batch");
         let p_swiglu = gpu.pso("k_df_swiglu");
         let p_lm_q8 = gpu.pso("k_df_lm_head_q8_0");
         let p_lm_q4k = gpu.pso("k_df_lm_head_q4k");
         let p_lm_bf16 = gpu.pso("k_df_lm_head_bf16");
+        let p_lm64_q8 = gpu.pso("k_df_lm_head64_q8_0");
+        let p_lm64_q4k = gpu.pso("k_df_lm_head64_q4k");
+        let p_lm64_bf16 = gpu.pso("k_df_lm_head64_bf16");
         let p_softcap = gpu.pso("k_df_softcap");
         let p_topk = gpu.pso("k_df_topk");
 
@@ -380,13 +492,17 @@ impl DFlash2 {
 
         Ok(Self {
             w_buf, pb_buf, a_buf, kv_buf, logits_buf, toks_buf, topk_ids_buf, topk_vals_buf, gpu, gguf,
-            p_embed, p_rmsnorm, p_gemm_q8, p_gemm_q4k, p_gemm_bf16, p_tap_q8, p_tap_q4k, p_tap_bf16,
-            p_conv, p_inject_kv, p_qk_rope, p_sdpa, p_sdpa_splitk, p_sdpa_reduce, p_swiglu, p_lm_q8, p_lm_q4k, p_lm_bf16, p_softcap, p_topk,
+            p_embed, p_rmsnorm,
+            p_gemm_q8, p_gemm_q4k, p_gemm_bf16, p_gemm64_q8, p_gemm64_q4k, p_gemm64_bf16,
+            p_tap_q8, p_tap_q4k, p_tap_bf16, p_tap64_q8, p_tap64_q4k, p_tap64_bf16,
+            p_conv, p_inject_kv, p_inject_kv_batch, p_qk_rope, p_qk_rope_batch,
+            p_sdpa, p_sdpa_splitk, p_sdpa_reduce, p_sdpa_splitk_batch, p_sdpa_reduce_batch,
+            p_swiglu, p_lm_q8, p_lm_q4k, p_lm_bf16, p_lm64_q8, p_lm64_q4k, p_lm64_bf16, p_softcap, p_topk,
             arena, layers, fc, enc_norm_off, out_norm_off, sel_hidden, sel_prev, sel_next,
             n_layer, e, ff, nh, nkv, hd, swa, swa_cap, block_size, conv_kernel, conv_group,
             selector_rank, selector_top_k, causal, rope_theta, rms_eps, logit_scale, softcap, softcap_post,
             mask_token_id, n_vocab: target_n_vocab, target_layers, injected_pos: 0, max_written_pos: 0, min_valid_pos: 0,
-            draft_sha256: None,
+            fail_pool_alloc: false, draft_sha256: None,
         })
     }
 
@@ -472,17 +588,25 @@ impl DFlash2 {
 
     #[inline]
     fn dispatch_gemm(&self, enc: &Enc, from_tap: bool, w: WRef, in_off: u32, out_off: u32, m: usize) {
+        let wide = m > 16;
         let pso = if from_tap {
-            match w.ty { T_Q8_0 => &self.p_tap_q8, T_Q4_K => &self.p_tap_q4k, _ => &self.p_tap_bf16 }
+            if wide {
+                match w.ty { T_Q8_0 => &self.p_tap64_q8, T_Q4_K => &self.p_tap64_q4k, _ => &self.p_tap64_bf16 }
+            } else {
+                match w.ty { T_Q8_0 => &self.p_tap_q8, T_Q4_K => &self.p_tap_q4k, _ => &self.p_tap_bf16 }
+            }
+        } else if wide {
+            match w.ty { T_Q8_0 => &self.p_gemm64_q8, T_Q4_K => &self.p_gemm64_q4k, _ => &self.p_gemm64_bf16 }
         } else {
             match w.ty { T_Q8_0 => &self.p_gemm_q8, T_Q4_K => &self.p_gemm_q4k, _ => &self.p_gemm_bf16 }
         };
+        let nrb = if wide { 64 } else { 16 };
         enc.pso(pso);
         enc.bytes(&DfGemmArgs {
             w_lo: w.lo(), w_hi: w.hi(), row_bytes: w.row_bytes, ty: w.ty,
             in_off, out_off, rows: w.rows, cols: w.cols, m_total: m as u32,
         }, 5);
-        enc.dispatch(((w.rows as usize).div_ceil(32), m.div_ceil(16), 1), 128);
+        enc.dispatch(((w.rows as usize).div_ceil(32), m.div_ceil(nrb), 1), 128);
     }
 
     /// Inject `n_tokens` (`1..=64`) committed target features from `tap_buf` at logical positions `pos0 .. pos0 + n_tokens`.
@@ -505,7 +629,7 @@ impl DFlash2 {
         enc.pso(&self.p_rmsnorm);
         enc.bytes(&DfNormArgs {
             in_off: self.arena.tmp, out_off: self.arena.half_buf, half_off: 0, w_off: self.enc_norm_off,
-            n: self.e as u32, out_mode: 1, eps: self.rms_eps,
+            n: self.e as u32, out_mode: 1, src_stride: 0, dst_per_w: 0, eps: self.rms_eps,
         }, 5);
         enc.dispatch((n_tokens, 1, 1), 256);
         enc.barrier();
@@ -610,7 +734,7 @@ impl DFlash2 {
             enc.pso(&self.p_rmsnorm);
             enc.bytes(&DfNormArgs {
                 in_off: self.arena.h, out_off: self.arena.norm, half_off: self.arena.half_buf, w_off: l.attn_norm_off,
-                n: self.e as u32, out_mode: 2, eps: self.rms_eps,
+                n: self.e as u32, out_mode: 2, src_stride: 0, dst_per_w: 0, eps: self.rms_eps,
             }, 5);
             enc.dispatch((b, 1, 1), 256);
             enc.barrier();
@@ -623,7 +747,7 @@ impl DFlash2 {
             enc.bytes(&DfConvArgs {
                 in_off: self.arena.norm, dyn_off: self.arena.dyn_c, out_off: self.arena.half_buf, res_off: 0,
                 base_off: l.attn_conv_base_off, e: self.e as u32, m_tokens: b as u32,
-                group_size: self.conv_group as u32, kernel_sz: self.conv_kernel as u32, side: 0, add_res: 2,
+                group_size: self.conv_group as u32, kernel_sz: self.conv_kernel as u32, side: 0, add_res: 2, block_len: b as u32,
             }, 5);
             enc.dispatch((n_be.div_ceil(256), 1, 1), 256);
             enc.barrier();
@@ -672,7 +796,7 @@ impl DFlash2 {
             enc.bytes(&DfConvArgs {
                 in_off: self.arena.tmp, dyn_off: self.arena.dyn_c, out_off: self.arena.h, res_off: self.arena.h,
                 base_off: l.attn_conv_base_off, e: self.e as u32, m_tokens: b as u32,
-                group_size: self.conv_group as u32, kernel_sz: self.conv_kernel as u32, side: 1, add_res: 1,
+                group_size: self.conv_group as u32, kernel_sz: self.conv_kernel as u32, side: 1, add_res: 1, block_len: b as u32,
             }, 5);
             enc.dispatch((n_be.div_ceil(256), 1, 1), 256);
             enc.barrier();
@@ -680,7 +804,7 @@ impl DFlash2 {
             enc.pso(&self.p_rmsnorm);
             enc.bytes(&DfNormArgs {
                 in_off: self.arena.h, out_off: self.arena.norm, half_off: self.arena.half_buf, w_off: l.ffn_norm_off,
-                n: self.e as u32, out_mode: 2, eps: self.rms_eps,
+                n: self.e as u32, out_mode: 2, src_stride: 0, dst_per_w: 0, eps: self.rms_eps,
             }, 5);
             enc.dispatch((b, 1, 1), 256);
             enc.barrier();
@@ -692,7 +816,7 @@ impl DFlash2 {
             enc.bytes(&DfConvArgs {
                 in_off: self.arena.norm, dyn_off: self.arena.dyn_c, out_off: self.arena.half_buf, res_off: 0,
                 base_off: l.ffn_conv_base_off, e: self.e as u32, m_tokens: b as u32,
-                group_size: self.conv_group as u32, kernel_sz: self.conv_kernel as u32, side: 0, add_res: 2,
+                group_size: self.conv_group as u32, kernel_sz: self.conv_kernel as u32, side: 0, add_res: 2, block_len: b as u32,
             }, 5);
             enc.dispatch((n_be.div_ceil(256), 1, 1), 256);
             enc.barrier();
@@ -713,7 +837,7 @@ impl DFlash2 {
             enc.bytes(&DfConvArgs {
                 in_off: self.arena.tmp, dyn_off: self.arena.dyn_c, out_off: self.arena.h, res_off: self.arena.h,
                 base_off: l.ffn_conv_base_off, e: self.e as u32, m_tokens: b as u32,
-                group_size: self.conv_group as u32, kernel_sz: self.conv_kernel as u32, side: 1, add_res: 1,
+                group_size: self.conv_group as u32, kernel_sz: self.conv_kernel as u32, side: 1, add_res: 1, block_len: b as u32,
             }, 5);
             enc.dispatch((n_be.div_ceil(256), 1, 1), 256);
             enc.barrier();
@@ -722,7 +846,7 @@ impl DFlash2 {
         enc.pso(&self.p_rmsnorm);
         enc.bytes(&DfNormArgs {
             in_off: self.arena.h + self.e as u32, out_off: self.arena.half_buf, half_off: 0, w_off: self.out_norm_off,
-            n: self.e as u32, out_mode: 1, eps: self.rms_eps,
+            n: self.e as u32, out_mode: 1, src_stride: 0, dst_per_w: 0, eps: self.rms_eps,
         }, 5);
         enc.dispatch((n_draft, 1, 1), 256);
         enc.barrier();
@@ -785,10 +909,59 @@ impl DFlash2 {
         out
     }
 
-    /// Build a dynamic `self.block_size`-node (<=16) speculative tree from ONE Pass-1 DFlash-2 pass
-    /// using priority-queue BFS on cumulative selector log-probabilities.
-    /// High-confidence turns (code/JSON) auto-degenerate to a linear 16-token chain; uncertain `<think>`
-    /// turns automatically reallocate dead tail slots into parallel early-slot branches at ZERO extra verify cost!
+    fn build_draft_tree(
+        &self,
+        anchor: u32,
+        tree_k: usize,
+        pred_per_w: usize,
+        cand_ids: &[u32],
+        cand_vals: &[f32],
+        gates: &[f32],
+    ) -> DraftTree {
+        let mut toks: Vec<u32> = Vec::with_capacity(tree_k);
+        let mut depth = [0u32; 16];
+        let mut mask = [0u32; 16];
+        let mut children: Vec<Vec<usize>> = Vec::with_capacity(tree_k);
+
+        toks.push(anchor);
+        depth[0] = 0;
+        mask[0] = 1u32;
+        children.push(Vec::new());
+
+        let max_branch = 6usize.min(self.selector_top_k);
+        let mut frontier: Vec<(f32, usize, u32, u32)> = Vec::with_capacity(tree_k * max_branch);
+        let push_children = |pid: usize, ptok: u32, pdep: u32, plp: f32, frontier: &mut Vec<(f32, usize, u32, u32)>| {
+            let t = pdep as usize;
+            if t >= pred_per_w { return; }
+            let ranked = self.score_slot(t, ptok, cand_ids, cand_vals, gates);
+            let max_s = ranked[0].1;
+            let sum_e: f32 = ranked.iter().map(|&(_, s)| (s - max_s).exp()).sum::<f32>().max(1e-20);
+            let log_z = max_s + sum_e.ln();
+            for &(cid, sc) in ranked.iter().take(max_branch) {
+                frontier.push((plp + (sc - log_z), pid, cid, pdep + 1));
+            }
+        };
+
+        push_children(0, anchor, 0, 0.0, &mut frontier);
+
+        while toks.len() < tree_k && !frontier.is_empty() {
+            let mut best_i = 0usize;
+            for i in 1..frontier.len() {
+                if frontier[i].0 > frontier[best_i].0 { best_i = i; }
+            }
+            let (lp, pid, cid, dep) = frontier.swap_remove(best_i);
+            let nid = toks.len();
+            toks.push(cid);
+            depth[nid] = dep;
+            mask[nid] = mask[pid] | (1u32 << nid);
+            children.push(Vec::new());
+            children[pid].push(nid);
+            push_children(nid, cid, dep, lp, &mut frontier);
+        }
+
+        DraftTree { toks, depth, mask, children }
+    }
+
     /// Build a dynamic `self.block_size`-node (<=16) speculative tree from ONE Pass-1 DFlash-2 pass
     /// using priority-queue BFS on cumulative selector log-probabilities.
     pub fn draft_tree(
@@ -814,54 +987,447 @@ impl DFlash2 {
             let gs = std::slice::from_raw_parts((self.a_buf.contents().as_ptr() as *const f32).add(self.arena.gate as usize), n_draft * rank);
             (ids, vals, gs)
         };
+        self.build_draft_tree(id_last, b, n_draft, cand_ids, cand_vals, gates)
+    }
 
-        let mut toks: Vec<u32> = Vec::with_capacity(b);
-        let mut depth = [0u32; 16];
-        let mut mask = [0u32; 16];
-        let mut children: Vec<Vec<usize>> = Vec::with_capacity(b);
+    // ---- Multi-Worker Batched DFlash-2 Pool (`B <= 4` workers in ONE Metal 4 forward pass!) ----
 
-        toks.push(id_last);
-        depth[0] = 0;
-        mask[0] = 1u32;
-        children.push(Vec::new());
+    pub fn try_init_swarm_pool(&self, max_lanes: usize) -> Option<DraftSwarmPool> {
+        if self.fail_pool_alloc || max_lanes == 0 || max_lanes > 4 {
+            return None;
+        }
+        let worker_kv_bytes = self.kv_buf.length();
+        let worker_stride_halves = (worker_kv_bytes / 2) as u64;
+        let max_pred_rows = max_lanes * (self.block_size - 1); // up to 4 * 15 = 60 packed prediction rows
+        let kv_buf = self.gpu.try_buffer(max_lanes * worker_kv_bytes)?;
+        let logits_buf = self.gpu.try_buffer(max_pred_rows * self.n_vocab * 4)?;
+        let verify_logits_buf = self.gpu.try_buffer(64 * self.n_vocab * 4)?;
+        let topk_ids_buf = self.gpu.try_buffer(max_pred_rows * self.selector_top_k * 4)?;
+        let topk_vals_buf = self.gpu.try_buffer(max_pred_rows * self.selector_top_k * 4)?;
+        Some(DraftSwarmPool {
+            kv_buf,
+            logits_buf,
+            verify_logits_buf,
+            topk_ids_buf,
+            topk_vals_buf,
+            worker_stride_halves,
+            worker_kv_bytes,
+            max_slots: max_lanes,
+            max_pred_rows,
+            n_vocab: self.n_vocab,
+            lane_owner: vec![None; max_lanes],
+            injected_pos: vec![0; max_lanes],
+            max_written_pos: vec![0; max_lanes],
+            min_valid_pos: vec![0; max_lanes],
+            seeded: vec![false; max_lanes],
+        })
+    }
 
-        let max_branch = 6usize.min(k);
-        let mut frontier: Vec<(f32, usize, u32, u32)> = Vec::with_capacity(b * max_branch);
-        let push_children = |pid: usize, ptok: u32, pdep: u32, plp: f32, frontier: &mut Vec<(f32, usize, u32, u32)>| {
-            let t = pdep as usize;
-            if t >= n_draft { return; }
-            let ranked = self.score_slot(t, ptok, cand_ids, cand_vals, gates);
-            let max_s = ranked[0].1;
-            let sum_e: f32 = ranked.iter().map(|&(_, s)| (s - max_s).exp()).sum::<f32>().max(1e-20);
-            let log_z = max_s + sum_e.ln();
-            for &(cid, sc) in ranked.iter().take(max_branch) {
-                frontier.push((plp + (sc - log_z), pid, cid, pdep + 1));
+    /// Map `active_slots` (`1..=pool.max_slots`) onto physical draft pool lanes, reusing any lane
+    /// already synchronized to `prefix_len + worker_steps[slot]` and seeding/cold-starting misses!
+    pub fn acquire_swarm_lanes(
+        &self,
+        pool: &mut DraftSwarmPool,
+        active_slots: &[u32],
+        prefix_len: usize,
+        worker_steps: &[usize],
+        base_df_ckpt: Option<&DraftCheckpoint>,
+    ) -> Vec<u32> {
+        assert!(active_slots.len() <= pool.max_slots);
+        let mut assigned: Vec<Option<usize>> = vec![None; active_slots.len()];
+        let mut lane_used = [false; 4];
+
+        // Pass 1: keep any lane already owned by an active slot at its exact current position.
+        for (i, &s_u32) in active_slots.iter().enumerate() {
+            let s = s_u32 as usize;
+            let abs_pos = prefix_len + worker_steps[s];
+            for l in 0..pool.max_slots {
+                if !lane_used[l]
+                    && pool.lane_owner[l] == Some(s)
+                    && pool.seeded[l]
+                    && pool.injected_pos[l] == abs_pos
+                {
+                    assigned[i] = Some(l);
+                    lane_used[l] = true;
+                    break;
+                }
             }
-        };
-
-        push_children(0, id_last, 0, 0.0, &mut frontier);
-
-        while toks.len() < b && !frontier.is_empty() {
-            let mut best_i = 0usize;
-            for i in 1..frontier.len() {
-                if frontier[i].0 > frontier[best_i].0 { best_i = i; }
-            }
-            let (lp, pid, cid, dep) = frontier.swap_remove(best_i);
-            let nid = toks.len();
-            toks.push(cid);
-            depth[nid] = dep;
-            mask[nid] = mask[pid] | (1u32 << nid);
-            children.push(Vec::new());
-            children[pid].push(nid);
-            push_children(nid, cid, dep, lp, &mut frontier);
         }
 
-        DraftTree { toks, depth, mask, children }
+        // Pass 2: assign remaining active slots to free/evicted lanes and seed them cleanly.
+        for (i, &s_u32) in active_slots.iter().enumerate() {
+            if assigned[i].is_some() {
+                continue;
+            }
+            let s = s_u32 as usize;
+            let step = worker_steps[s];
+            let abs_pos = prefix_len + step;
+            let lane = (0..pool.max_slots)
+                .find(|&l| !lane_used[l] && pool.lane_owner[l].is_none())
+                .or_else(|| (0..pool.max_slots).find(|&l| !lane_used[l]))
+                .expect("pool has at least active_slots.len() lanes");
+            lane_used[lane] = true;
+            pool.lane_owner[lane] = Some(s);
+            let ckpt = if step == 0 { base_df_ckpt } else { None };
+            self.seed_swarm_slot(pool, lane, abs_pos, ckpt);
+            assigned[i] = Some(lane);
+        }
+
+        assigned.into_iter().map(|l| l.unwrap() as u32).collect()
+    }
+
+    /// Seed a draft pool slot from `base_df_ckpt` (when worker has `cur_step == 0`) or cold-start at `abs_pos`.
+    pub fn seed_swarm_slot(
+        &self,
+        pool: &mut DraftSwarmPool,
+        slot: usize,
+        abs_pos: usize,
+        base_df_ckpt: Option<&DraftCheckpoint>,
+    ) {
+        assert!(slot < pool.max_slots);
+        if let Some(ckpt) = base_df_ckpt {
+            if ckpt.is_valid() && ckpt.injected_pos == abs_pos {
+                let src = ckpt.kv_buf.as_ref().unwrap();
+                let dst_off = slot * pool.worker_kv_bytes;
+                self.gpu.blit_copies(
+                    &[(src, 0, &pool.kv_buf, dst_off, pool.worker_kv_bytes)],
+                    "dflash2_seed_pool_slot",
+                );
+                pool.injected_pos[slot] = ckpt.injected_pos;
+                pool.max_written_pos[slot] = ckpt.max_written_pos;
+                pool.min_valid_pos[slot] = ckpt.min_valid_pos;
+                pool.seeded[slot] = true;
+                return;
+            }
+        }
+        pool.injected_pos[slot] = abs_pos;
+        pool.max_written_pos[slot] = abs_pos;
+        pool.min_valid_pos[slot] = abs_pos;
+        pool.seeded[slot] = true;
+    }
+
+    pub fn reset_swarm_slot_cold(&self, pool: &mut DraftSwarmPool, slot: usize, abs_pos: usize) {
+        assert!(slot < pool.max_slots);
+        pool.injected_pos[slot] = abs_pos;
+        pool.max_written_pos[slot] = abs_pos;
+        pool.min_valid_pos[slot] = abs_pos;
+        pool.seeded[slot] = true;
+    }
+
+    /// Batched ragged injection: inject `n_tokens` (`1..=64`) contiguous rows from `tap_buf`
+    /// into per-row `(row_slots[i], row_pos[i])` in `pool.kv_buf` in ONE Metal 4 command buffer!
+    pub fn inject_swarm_batch(
+        &self,
+        pool: &mut DraftSwarmPool,
+        tap_buf: &Buf,
+        row_slots: &[u32],
+        row_pos: &[u32],
+    ) {
+        let n_tokens = row_slots.len();
+        assert!(n_tokens >= 1 && n_tokens <= 64 && row_pos.len() == n_tokens);
+        let mut rs = [0u32; 64];
+        let mut rp = [0u32; 64];
+        for i in 0..n_tokens {
+            let s = row_slots[i] as usize;
+            assert!(s < pool.max_slots);
+            rs[i] = row_slots[i];
+            rp[i] = row_pos[i];
+        }
+
+        let cb = self.gpu.cmd();
+        let enc = Enc::new(&cb);
+        enc.buf(&self.w_buf, 0, 0);
+        enc.buf(&self.pb_buf, 0, 1);
+        enc.buf(&self.a_buf, 0, 2);
+        enc.buf(&pool.kv_buf, 0, 3);
+        enc.buf(tap_buf, 0, 8);
+
+        self.dispatch_gemm(&enc, true, self.fc, 0, self.arena.tmp, n_tokens);
+        enc.barrier();
+
+        enc.pso(&self.p_rmsnorm);
+        enc.bytes(&DfNormArgs {
+            in_off: self.arena.tmp, out_off: self.arena.half_buf, half_off: 0, w_off: self.enc_norm_off,
+            n: self.e as u32, out_mode: 1, src_stride: 0, dst_per_w: 0, eps: self.rms_eps,
+        }, 5);
+        enc.dispatch((n_tokens, 1, 1), 256);
+        enc.barrier();
+
+        for l in &self.layers {
+            self.dispatch_gemm(&enc, false, l.wk, self.arena.half_buf, self.arena.k, n_tokens);
+            self.dispatch_gemm(&enc, false, l.wv, self.arena.half_buf, self.arena.v, n_tokens);
+            enc.barrier();
+
+            enc.pso(&self.p_inject_kv_batch);
+            enc.bytes(&DfInjectBatchArgs {
+                k_off: self.arena.k, v_off: self.arena.v, kn_off: l.k_norm_off,
+                kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
+                worker_stride_lo: pool.worker_stride_halves as u32,
+                worker_stride_hi: (pool.worker_stride_halves >> 32) as u32,
+                kv_cap: self.swa_cap as u32, nkv: self.nkv as u32, hd: self.hd as u32,
+                rope_theta: self.rope_theta, eps: self.rms_eps,
+                row_slots: rs, row_pos: rp,
+            }, 5);
+            enc.dispatch((self.nkv, n_tokens, 1), self.hd);
+            enc.barrier();
+        }
+
+        enc.end();
+        cb.commit();
+        wait_ok(&cb, "dflash2_inject_swarm_batch");
+
+        for i in 0..n_tokens {
+            let s = row_slots[i] as usize;
+            let p_end = (row_pos[i] as usize) + 1;
+            pool.injected_pos[s] = p_end;
+            pool.max_written_pos[s] = pool.max_written_pos[s].max(p_end);
+        }
+    }
+
+    /// Batched Pass-1 DFlash-2 draft across `n_workers` (`1..=4`, `D = block_size = 16`, `M_draft = B * 16 <= 64`)
+    /// in ONE wide `NRB=64` Metal 4 forward pass, returning one `tree_k`-node (`2..=block_size`) `DraftTree` per worker!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_trees_batch(
+        &self,
+        pool: &DraftSwarmPool,
+        target_w_buf: &Buf,
+        target_emb: WRef,
+        target_out_w: WRef,
+        worker_slots: &[u32],
+        anchors: &[u32],
+        tree_k: usize,
+    ) -> Vec<DraftTree> {
+        let nw = worker_slots.len();
+        let b = self.block_size;
+        assert!(nw >= 1 && nw <= 4 && anchors.len() == nw);
+        assert!(nw * b <= 64, "batched draft requires nw * block_size <= 64");
+        assert!(tree_k >= 2 && tree_k <= b, "tree_k {tree_k} out of 2..={b}");
+        let m_tot = nw * b;
+        let pred_per_w = tree_k - 1;
+        let m_pred = nw * pred_per_w;
+        assert!(m_pred <= pool.max_pred_rows);
+
+        let mut w_slots = [0u32; 8];
+        let mut w_pos0 = [0u32; 8];
+        let mut w_min_valid = [0u32; 8];
+        unsafe {
+            let dst = self.toks_buf.contents().as_ptr() as *mut u32;
+            for wi in 0..nw {
+                let s = worker_slots[wi] as usize;
+                assert!(s < pool.max_slots && pool.seeded[s]);
+                assert!((anchors[wi] as usize) < self.n_vocab);
+                w_slots[wi] = s as u32;
+                w_pos0[wi] = pool.injected_pos[s] as u32;
+                w_min_valid[wi] = pool.min_valid_pos[s] as u32;
+                *dst.add(wi * b) = anchors[wi];
+                for j in 1..b {
+                    *dst.add(wi * b + j) = self.mask_token_id;
+                }
+            }
+        }
+
+        let cb = self.gpu.cmd();
+        let enc = Enc::new(&cb);
+        enc.buf(&self.w_buf, 0, 0);
+        enc.buf(&self.pb_buf, 0, 1);
+        enc.buf(&self.a_buf, 0, 2);
+        enc.buf(&pool.kv_buf, 0, 3);
+        enc.buf(&pool.logits_buf, 0, 4);
+        enc.buf(&self.toks_buf, 0, 6);
+        enc.buf(target_w_buf, 0, 7);
+        enc.buf(&pool.topk_ids_buf, 0, 9);
+        enc.buf(&pool.topk_vals_buf, 0, 10);
+
+        enc.pso(&self.p_embed);
+        enc.bytes(&DfEmbedArgs {
+            emb_lo: target_emb.lo(), emb_hi: target_emb.hi(), row_bytes: target_emb.row_bytes,
+            ty: target_emb.ty, out_off: self.arena.h, e: self.e as u32,
+        }, 5);
+        enc.dispatch((m_tot, 1, 1), 256);
+        enc.barrier();
+
+        let scale = 1.0f32 / (self.hd as f32).sqrt();
+        let n_me = m_tot * self.e;
+        let n_mff = m_tot * self.ff;
+        let gqa = self.nh / self.nkv;
+        let pairs_per_w = b.div_ceil(2);
+
+        for l in &self.layers {
+            enc.pso(&self.p_rmsnorm);
+            enc.bytes(&DfNormArgs {
+                in_off: self.arena.h, out_off: self.arena.norm, half_off: self.arena.half_buf, w_off: l.attn_norm_off,
+                n: self.e as u32, out_mode: 2, src_stride: 0, dst_per_w: 0, eps: self.rms_eps,
+            }, 5);
+            enc.dispatch((m_tot, 1, 1), 256);
+            enc.barrier();
+
+            self.dispatch_gemm(&enc, false, l.attn_conv_proj, self.arena.half_buf, self.arena.dyn_c, m_tot);
+            enc.barrier();
+
+            enc.pso(&self.p_conv);
+            enc.bytes(&DfConvArgs {
+                in_off: self.arena.norm, dyn_off: self.arena.dyn_c, out_off: self.arena.half_buf, res_off: 0,
+                base_off: l.attn_conv_base_off, e: self.e as u32, m_tokens: m_tot as u32,
+                group_size: self.conv_group as u32, kernel_sz: self.conv_kernel as u32, side: 0, add_res: 2, block_len: b as u32,
+            }, 5);
+            enc.dispatch((n_me.div_ceil(256), 1, 1), 256);
+            enc.barrier();
+
+            self.dispatch_gemm(&enc, false, l.wq, self.arena.half_buf, self.arena.q, m_tot);
+            self.dispatch_gemm(&enc, false, l.wk, self.arena.half_buf, self.arena.k, m_tot);
+            self.dispatch_gemm(&enc, false, l.wv, self.arena.half_buf, self.arena.v, m_tot);
+            enc.barrier();
+
+            enc.pso(&self.p_qk_rope_batch);
+            enc.bytes(&DfQkRopeBatchArgs {
+                q_off: self.arena.q, k_off: self.arena.k, qn_off: l.q_norm_off, kn_off: l.k_norm_off,
+                b_len: b as u32, nh: self.nh as u32, nkv: self.nkv as u32, hd: self.hd as u32,
+                rope_theta: self.rope_theta, eps: self.rms_eps, worker_pos0: w_pos0,
+            }, 5);
+            enc.dispatch((self.nh + self.nkv, m_tot, 1), self.hd);
+            enc.barrier();
+
+            let sa = DfSdpaBatchArgs {
+                q_off: self.arena.q, k_off: self.arena.k, v_off: self.arena.v,
+                out_off: self.arena.half_buf, scratch_off: self.arena.sdpa_scratch,
+                kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
+                worker_stride_lo: pool.worker_stride_halves as u32,
+                worker_stride_hi: (pool.worker_stride_halves >> 32) as u32,
+                kv_cap: self.swa_cap as u32, swa: self.swa as u32, b_len: b as u32, n_workers: nw as u32,
+                nh: self.nh as u32, nkv: self.nkv as u32, hd: self.hd as u32,
+                causal: u32::from(self.causal), scale,
+                worker_slots: w_slots, worker_pos0: w_pos0, worker_min_valid: w_min_valid,
+            };
+            enc.pso(&self.p_sdpa_splitk_batch);
+            enc.bytes(&sa, 5);
+            enc.dispatch((self.nkv, nw * pairs_per_w, 8), 2 * gqa * 32);
+            enc.barrier();
+            enc.pso(&self.p_sdpa_reduce_batch);
+            enc.bytes(&sa, 5);
+            enc.dispatch((self.nh, m_tot, 1), 32);
+            enc.barrier();
+
+            self.dispatch_gemm(&enc, false, l.wo, self.arena.half_buf, self.arena.tmp, m_tot);
+            enc.barrier();
+
+            enc.pso(&self.p_conv);
+            enc.bytes(&DfConvArgs {
+                in_off: self.arena.tmp, dyn_off: self.arena.dyn_c, out_off: self.arena.h, res_off: self.arena.h,
+                base_off: l.attn_conv_base_off, e: self.e as u32, m_tokens: m_tot as u32,
+                group_size: self.conv_group as u32, kernel_sz: self.conv_kernel as u32, side: 1, add_res: 1, block_len: b as u32,
+            }, 5);
+            enc.dispatch((n_me.div_ceil(256), 1, 1), 256);
+            enc.barrier();
+
+            enc.pso(&self.p_rmsnorm);
+            enc.bytes(&DfNormArgs {
+                in_off: self.arena.h, out_off: self.arena.norm, half_off: self.arena.half_buf, w_off: l.ffn_norm_off,
+                n: self.e as u32, out_mode: 2, src_stride: 0, dst_per_w: 0, eps: self.rms_eps,
+            }, 5);
+            enc.dispatch((m_tot, 1, 1), 256);
+            enc.barrier();
+
+            self.dispatch_gemm(&enc, false, l.ffn_conv_proj, self.arena.half_buf, self.arena.dyn_c, m_tot);
+            enc.barrier();
+
+            enc.pso(&self.p_conv);
+            enc.bytes(&DfConvArgs {
+                in_off: self.arena.norm, dyn_off: self.arena.dyn_c, out_off: self.arena.half_buf, res_off: 0,
+                base_off: l.ffn_conv_base_off, e: self.e as u32, m_tokens: m_tot as u32,
+                group_size: self.conv_group as u32, kernel_sz: self.conv_kernel as u32, side: 0, add_res: 2, block_len: b as u32,
+            }, 5);
+            enc.dispatch((n_me.div_ceil(256), 1, 1), 256);
+            enc.barrier();
+
+            self.dispatch_gemm(&enc, false, l.ffn_gate, self.arena.half_buf, self.arena.ffg, m_tot);
+            self.dispatch_gemm(&enc, false, l.ffn_up, self.arena.half_buf, self.arena.ffu, m_tot);
+            enc.barrier();
+
+            enc.pso(&self.p_swiglu);
+            enc.bytes(&DfSwigluArgs { gate_off: self.arena.ffg, up_off: self.arena.ffu, out_off: self.arena.half_buf, n: n_mff as u32 }, 5);
+            enc.dispatch((n_mff.div_ceil(256), 1, 1), 256);
+            enc.barrier();
+
+            self.dispatch_gemm(&enc, false, l.ffn_down, self.arena.half_buf, self.arena.tmp, m_tot);
+            enc.barrier();
+
+            enc.pso(&self.p_conv);
+            enc.bytes(&DfConvArgs {
+                in_off: self.arena.tmp, dyn_off: self.arena.dyn_c, out_off: self.arena.h, res_off: self.arena.h,
+                base_off: l.ffn_conv_base_off, e: self.e as u32, m_tokens: m_tot as u32,
+                group_size: self.conv_group as u32, kernel_sz: self.conv_kernel as u32, side: 1, add_res: 1, block_len: b as u32,
+            }, 5);
+            enc.dispatch((n_me.div_ceil(256), 1, 1), 256);
+            enc.barrier();
+        }
+
+        // Pack ONLY the `nw * (tree_k - 1)` prediction rows `[w*16 + 1 .. w*16 + tree_k)` directly into half_buf!
+        enc.pso(&self.p_rmsnorm);
+        enc.bytes(&DfNormArgs {
+            in_off: self.arena.h, out_off: self.arena.half_buf, half_off: 0, w_off: self.out_norm_off,
+            n: self.e as u32, out_mode: 1, src_stride: b as u32, dst_per_w: pred_per_w as u32, eps: self.rms_eps,
+        }, 5);
+        enc.dispatch((m_pred, 1, 1), 256);
+        enc.barrier();
+
+        let pre_softcap = if self.softcap_post { 0.0 } else { self.softcap };
+        let wide_lm = m_pred > 16;
+        let lm_pso = if wide_lm {
+            match target_out_w.ty { T_Q8_0 => &self.p_lm64_q8, T_Q4_K => &self.p_lm64_q4k, _ => &self.p_lm64_bf16 }
+        } else {
+            match target_out_w.ty { T_Q8_0 => &self.p_lm_q8, T_Q4_K => &self.p_lm_q4k, _ => &self.p_lm_bf16 }
+        };
+        let lm_nrb = if wide_lm { 64 } else { 16 };
+        enc.pso(lm_pso);
+        enc.bytes(&DfLmHeadArgs {
+            w_lo: target_out_w.lo(), w_hi: target_out_w.hi(), row_bytes: target_out_w.row_bytes,
+            ty: target_out_w.ty, in_off: self.arena.half_buf, rows: target_out_w.rows, cols: target_out_w.cols,
+            m_out: m_pred as u32, logit_scale: self.logit_scale, softcap: pre_softcap,
+        }, 5);
+        enc.dispatch(((target_out_w.rows as usize).div_ceil(32), m_pred.div_ceil(lm_nrb), 1), 128);
+        self.dispatch_gemm(&enc, false, self.sel_hidden, self.arena.half_buf, self.arena.gate, m_pred);
+        enc.barrier();
+
+        if self.logit_scale != 0.0 || pre_softcap > 0.0 {
+            let n_log = m_pred * self.n_vocab;
+            enc.pso(&self.p_softcap);
+            enc.bytes(&DfSoftcapArgs { n: n_log as u32, logit_scale: self.logit_scale, softcap: pre_softcap }, 5);
+            enc.dispatch((n_log.div_ceil(256), 1, 1), 256);
+            enc.barrier();
+        }
+
+        enc.pso(&self.p_topk);
+        enc.bytes(&TopKArgs { n_vocab: self.n_vocab as u32, k: self.selector_top_k as u32 }, 5);
+        enc.dispatch((m_pred, 1, 1), 256);
+
+        enc.end();
+        cb.commit();
+        wait_ok(&cb, "dflash2_draft_trees_batch");
+
+        // Build each worker's `tree_k`-node speculative tree independently via Markov frontier BFS!
+        let k = self.selector_top_k;
+        let rank = self.selector_rank;
+        let (all_ids, all_vals, all_gates) = unsafe {
+            let ids = std::slice::from_raw_parts(pool.topk_ids_buf.contents().as_ptr() as *const u32, m_pred * k);
+            let vals = std::slice::from_raw_parts(pool.topk_vals_buf.contents().as_ptr() as *const f32, m_pred * k);
+            let gs = std::slice::from_raw_parts((self.a_buf.contents().as_ptr() as *const f32).add(self.arena.gate as usize), m_pred * rank);
+            (ids, vals, gs)
+        };
+
+        let mut trees = Vec::with_capacity(nw);
+        for wi in 0..nw {
+            let base_row = wi * pred_per_w;
+            let cand_ids = &all_ids[base_row * k..(base_row + pred_per_w) * k];
+            let cand_vals = &all_vals[base_row * k..(base_row + pred_per_w) * k];
+            let gates = &all_gates[base_row * rank..(base_row + pred_per_w) * rank];
+            trees.push(self.build_draft_tree(anchors[wi], tree_k, pred_per_w, cand_ids, cand_vals, gates));
+        }
+        trees
     }
 }
 
 #[inline]
-fn f16_to_f32(h: u16) -> f32 {
+pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) as u32) << 31;
     let exp = ((h >> 10) & 0x1F) as u32;
     let mant = (h & 0x03FF) as u32;

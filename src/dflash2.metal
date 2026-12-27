@@ -67,9 +67,10 @@ kernel void k_df_embed(
     }
 }
 
-// ---- 2. Batched RMSNorm (optional fused half copy or direct half output!) ----
-struct DfNormArgs { uint in_off, out_off, half_off, w_off, n, out_mode; float eps; };
+// ---- 2. Batched RMSNorm (optional fused half copy, direct half output, or packed pred-row gather!) ----
+struct DfNormArgs { uint in_off, out_off, half_off, w_off, n, out_mode, src_stride, dst_per_w; float eps; };
 // out_mode: 0 = float to out_off only; 1 = half to out_off only; 2 = float to out_off AND half to half_off
+// If src_stride > 0: reads row `(m / dst_per_w) * src_stride + 1 + (m % dst_per_w)` (packs B*(K-1) prediction rows!)
 
 kernel void k_df_rmsnorm(
     device const uchar * PB [[buffer(1)]],
@@ -81,7 +82,10 @@ kernel void k_df_rmsnorm(
     ushort lane [[thread_index_in_simdgroup]]
 ) {
     threadgroup float sh[32];
-    device const float * x = A + a.in_off + m * a.n;
+    const uint src_row = (a.src_stride > 0u)
+        ? ((m / a.dst_per_w) * a.src_stride + 1u + (m % a.dst_per_w))
+        : m;
+    device const float * x = A + a.in_off + src_row * a.n;
     device const float * w = (device const float *) (PB + a.w_off);
     float ss = 0.0f;
     for (uint i = tid; i < a.n; i += 256u) { float xi = x[i]; ss += xi * xi; }
@@ -150,7 +154,7 @@ inline void df_deq32_tg(device const uchar * row, uint k0, threadgroup half4 * d
 
 struct DfGemmArgs { uint w_lo, w_hi, row_bytes, ty, in_off, out_off, rows, cols, m_total; };
 
-template <uint WTYPE, typename XScalar>
+template <uint WTYPE, typename XScalar, int NRB>
 inline void df_mt_core(
     device const uchar * W,
     device XScalar * XBUF,
@@ -160,7 +164,7 @@ inline void df_mt_core(
     uint2 tg_id, ushort tid
 ) {
     const int ra = int(tg_id.x) * MT_NRA;
-    const int rb = int(tg_id.y) * MT_NRB;
+    const int rb = int(tg_id.y) * NRB;
     const int M = int(rows);
     const int N = int(m_total);
     const int K = int(cols);
@@ -173,7 +177,7 @@ inline void df_mt_core(
 
     mpp::tensor_ops::matmul2d<
         mpp::tensor_ops::matmul2d_descriptor(
-            MT_NRB, MT_NRA, MT_BK, false, true, true,
+            NRB, MT_NRA, MT_BK, false, true, true,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<4>> mm;
 
@@ -190,13 +194,13 @@ inline void df_mt_core(
     }
 
     const int tileM = min(MT_NRA, M - ra);
-    const int tileN = min(MT_NRB, N - rb);
+    const int tileN = min(NRB, N - rb);
     device float * dstTile = YBUF + (ulong)rb * (ulong)M + (ulong)ra;
     auto tD = tensor(dstTile, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
     cT.store(tD);
 }
 
-template <uint WTYPE>
+template <uint WTYPE, int NRB>
 kernel void k_df_gemm_mt(
     device const uchar * W [[buffer(0)]],
     device float * A [[buffer(2)]],
@@ -206,10 +210,10 @@ kernel void k_df_gemm_mt(
 ) {
     threadgroup half sa[MT_NRA * MT_BK];
     const ulong base = (ulong(a.w_hi) << 32) | a.w_lo;
-    df_mt_core<WTYPE, half>(W, (device half *) (A + a.in_off), A + a.out_off, sa, base, a.row_bytes, a.rows, a.cols, a.m_total, tg_id, tid);
+    df_mt_core<WTYPE, half, NRB>(W, (device half *) (A + a.in_off), A + a.out_off, sa, base, a.row_bytes, a.rows, a.cols, a.m_total, tg_id, tid);
 }
 
-template <uint WTYPE>
+template <uint WTYPE, int NRB>
 kernel void k_df_gemm_tap_mt(
     device const uchar * W [[buffer(0)]],
     device float * A [[buffer(2)]],
@@ -220,18 +224,24 @@ kernel void k_df_gemm_tap_mt(
 ) {
     threadgroup half sa[MT_NRA * MT_BK];
     const ulong base = (ulong(a.w_hi) << 32) | a.w_lo;
-    df_mt_core<WTYPE, float>(W, TAP + a.in_off, A + a.out_off, sa, base, a.row_bytes, a.rows, a.cols, a.m_total, tg_id, tid);
+    df_mt_core<WTYPE, float, NRB>(W, TAP + a.in_off, A + a.out_off, sa, base, a.row_bytes, a.rows, a.cols, a.m_total, tg_id, tid);
 }
 
-template [[host_name("k_df_gemm_q8_0")]]     kernel void k_df_gemm_mt<8u>(device const uchar *, device float *, constant DfGemmArgs &, uint2, ushort);
-template [[host_name("k_df_gemm_q4k")]]      kernel void k_df_gemm_mt<12u>(device const uchar *, device float *, constant DfGemmArgs &, uint2, ushort);
-template [[host_name("k_df_gemm_bf16")]]     kernel void k_df_gemm_mt<30u>(device const uchar *, device float *, constant DfGemmArgs &, uint2, ushort);
-template [[host_name("k_df_gemm_tap_q8_0")]] kernel void k_df_gemm_tap_mt<8u>(device const uchar *, device float *, device float *, constant DfGemmArgs &, uint2, ushort);
-template [[host_name("k_df_gemm_tap_q4k")]]  kernel void k_df_gemm_tap_mt<12u>(device const uchar *, device float *, device float *, constant DfGemmArgs &, uint2, ushort);
-template [[host_name("k_df_gemm_tap_bf16")]] kernel void k_df_gemm_tap_mt<30u>(device const uchar *, device float *, device float *, constant DfGemmArgs &, uint2, ushort);
+template [[host_name("k_df_gemm_q8_0")]]       kernel void k_df_gemm_mt<8u, 16>(device const uchar *, device float *, constant DfGemmArgs &, uint2, ushort);
+template [[host_name("k_df_gemm_q4k")]]        kernel void k_df_gemm_mt<12u, 16>(device const uchar *, device float *, constant DfGemmArgs &, uint2, ushort);
+template [[host_name("k_df_gemm_bf16")]]       kernel void k_df_gemm_mt<30u, 16>(device const uchar *, device float *, constant DfGemmArgs &, uint2, ushort);
+template [[host_name("k_df_gemm64_q8_0")]]     kernel void k_df_gemm_mt<8u, 64>(device const uchar *, device float *, constant DfGemmArgs &, uint2, ushort);
+template [[host_name("k_df_gemm64_q4k")]]      kernel void k_df_gemm_mt<12u, 64>(device const uchar *, device float *, constant DfGemmArgs &, uint2, ushort);
+template [[host_name("k_df_gemm64_bf16")]]     kernel void k_df_gemm_mt<30u, 64>(device const uchar *, device float *, constant DfGemmArgs &, uint2, ushort);
+template [[host_name("k_df_gemm_tap_q8_0")]]   kernel void k_df_gemm_tap_mt<8u, 16>(device const uchar *, device float *, device float *, constant DfGemmArgs &, uint2, ushort);
+template [[host_name("k_df_gemm_tap_q4k")]]    kernel void k_df_gemm_tap_mt<12u, 16>(device const uchar *, device float *, device float *, constant DfGemmArgs &, uint2, ushort);
+template [[host_name("k_df_gemm_tap_bf16")]]   kernel void k_df_gemm_tap_mt<30u, 16>(device const uchar *, device float *, device float *, constant DfGemmArgs &, uint2, ushort);
+template [[host_name("k_df_gemm_tap64_q8_0")]] kernel void k_df_gemm_tap_mt<8u, 64>(device const uchar *, device float *, device float *, constant DfGemmArgs &, uint2, ushort);
+template [[host_name("k_df_gemm_tap64_q4k")]]  kernel void k_df_gemm_tap_mt<12u, 64>(device const uchar *, device float *, device float *, constant DfGemmArgs &, uint2, ushort);
+template [[host_name("k_df_gemm_tap64_bf16")]] kernel void k_df_gemm_tap_mt<30u, 64>(device const uchar *, device float *, device float *, constant DfGemmArgs &, uint2, ushort);
 
-// ---- 4. DFlash-2 Dynamic Depthwise Conv (kernel=2, group=16, side in {0, 1}, optional residual add) ----
-struct DfConvArgs { uint in_off, dyn_off, out_off, res_off, base_off, e, m_tokens, group_size, kernel_sz, side, add_res; };
+// ---- 4. DFlash-2 Dynamic Depthwise Conv (worker-isolated via block_len so worker w never reads worker w-1!) ----
+struct DfConvArgs { uint in_off, dyn_off, out_off, res_off, base_off, e, m_tokens, group_size, kernel_sz, side, add_res, block_len; };
 
 kernel void k_df_conv(
     device const uchar * PB [[buffer(1)]],
@@ -243,6 +253,7 @@ kernel void k_df_conv(
     if (idx >= total) return;
     const uint t = idx / a.e;
     const uint c = idx - t * a.e;
+    const uint local_t = (a.block_len > 0u) ? (t % a.block_len) : t;
     const uint n_groups = a.e / a.group_size;
     const uint g = c / a.group_size;
     const uint dyn_stride = 2u * a.kernel_sz * n_groups;
@@ -252,7 +263,7 @@ kernel void k_df_conv(
 
     float sum = 0.0f;
     for (uint tap = 0; tap < a.kernel_sz; tap++) {
-        if (t >= tap) {
+        if (local_t >= tap) {
             const float dc = dyn[(a.side * a.kernel_sz + tap) * n_groups + g];
             const float bc = base[(a.side * a.kernel_sz + tap) * a.e + c];
             sum += (dc + bc) * x[(t - tap) * a.e + c];
@@ -562,7 +573,7 @@ kernel void k_df_swiglu(device float * A [[buffer(2)]], constant DfSwigluArgs & 
 // ---- 8. Metal 4 Neural Accelerator Shared Target LM Head (native FP16xFP16!) ----
 struct DfLmHeadArgs { uint w_lo, w_hi, row_bytes, ty, in_off, rows, cols, m_out; float logit_scale, softcap; };
 
-template <uint WTYPE>
+template <uint WTYPE, int NRB>
 kernel void k_df_lm_head_mt(
     device const uchar * TW [[buffer(7)]],
     device float * A [[buffer(2)]],
@@ -573,12 +584,15 @@ kernel void k_df_lm_head_mt(
 ) {
     threadgroup half sa[MT_NRA * MT_BK];
     const ulong base = (ulong(a.w_hi) << 32) | a.w_lo;
-    df_mt_core<WTYPE, half>(TW, (device half *) (A + a.in_off), LOGITS, sa, base, a.row_bytes, a.rows, a.cols, a.m_out, tg_id, tid);
+    df_mt_core<WTYPE, half, NRB>(TW, (device half *) (A + a.in_off), LOGITS, sa, base, a.row_bytes, a.rows, a.cols, a.m_out, tg_id, tid);
 }
 
-template [[host_name("k_df_lm_head_q8_0")]] kernel void k_df_lm_head_mt<8u>(device const uchar *, device float *, device float *, constant DfLmHeadArgs &, uint2, ushort);
-template [[host_name("k_df_lm_head_q4k")]]  kernel void k_df_lm_head_mt<12u>(device const uchar *, device float *, device float *, constant DfLmHeadArgs &, uint2, ushort);
-template [[host_name("k_df_lm_head_bf16")]] kernel void k_df_lm_head_mt<30u>(device const uchar *, device float *, device float *, constant DfLmHeadArgs &, uint2, ushort);
+template [[host_name("k_df_lm_head_q8_0")]]   kernel void k_df_lm_head_mt<8u, 16>(device const uchar *, device float *, device float *, constant DfLmHeadArgs &, uint2, ushort);
+template [[host_name("k_df_lm_head_q4k")]]    kernel void k_df_lm_head_mt<12u, 16>(device const uchar *, device float *, device float *, constant DfLmHeadArgs &, uint2, ushort);
+template [[host_name("k_df_lm_head_bf16")]]   kernel void k_df_lm_head_mt<30u, 16>(device const uchar *, device float *, device float *, constant DfLmHeadArgs &, uint2, ushort);
+template [[host_name("k_df_lm_head64_q8_0")]] kernel void k_df_lm_head_mt<8u, 64>(device const uchar *, device float *, device float *, constant DfLmHeadArgs &, uint2, ushort);
+template [[host_name("k_df_lm_head64_q4k")]]  kernel void k_df_lm_head_mt<12u, 64>(device const uchar *, device float *, device float *, constant DfLmHeadArgs &, uint2, ushort);
+template [[host_name("k_df_lm_head64_bf16")]] kernel void k_df_lm_head_mt<30u, 64>(device const uchar *, device float *, device float *, constant DfLmHeadArgs &, uint2, ushort);
 
 struct DfSoftcapArgs { uint n; float logit_scale, softcap; };
 kernel void k_df_softcap(device float * LOGITS [[buffer(4)]], constant DfSoftcapArgs & a [[buffer(5)]], uint idx [[thread_position_in_grid]]) {
@@ -664,4 +678,252 @@ kernel void k_df_topk(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+// ---- 10. Multi-Worker Batched DFlash-2 Kernels (B <= 8 workers, worker-isolated rings & blocks!) ----
+
+struct DfInjectBatchArgs {
+    uint k_off, v_off, kn_off, kv_off_lo, kv_off_hi;
+    uint worker_stride_lo, worker_stride_hi;
+    uint kv_cap, nkv, hd;
+    float rope_theta, eps;
+    uint row_slots[64];
+    uint row_pos[64];
+};
+
+kernel void k_df_inject_kv_batch(
+    device const uchar * PB [[buffer(1)]],
+    device const float * A [[buffer(2)]],
+    device half * KV [[buffer(3)]],
+    constant DfInjectBatchArgs & a [[buffer(5)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sh[32];
+    threadgroup float hbuf[128];
+    const uint hi = gid.x;
+    const uint m = gid.y;
+    const uint pos = a.row_pos[m];
+    const uint slot = a.row_slots[m];
+    const uint stride_tok = a.nkv * a.hd;
+    device const float * k_in = A + a.k_off + m * stride_tok + hi * a.hd;
+    device const float * w = (device const float *) (PB + a.kn_off);
+
+    const float val = k_in[tid];
+    const float ss = tg_sum(val * val, sh, sg, lane, a.hd / 32u);
+    hbuf[tid] = val * rsqrt(ss / float(a.hd) + a.eps) * w[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint half_d = a.hd >> 1;
+    const uint i = (tid < half_d) ? tid : (tid - half_d);
+    const float freq = pow(a.rope_theta, -float(2u * i) / float(a.hd));
+    const float ang = float(pos) * freq;
+    const float c = cos(ang), s = sin(ang);
+    const float x0 = hbuf[i], x1 = hbuf[i + half_d];
+    const float k_rot = (tid < half_d) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+
+    const uint slot_pos = pos % a.kv_cap;
+    const ulong worker_stride = (ulong(a.worker_stride_hi) << 32) | ulong(a.worker_stride_lo);
+    const ulong kv_base = (ulong)slot * worker_stride + ((ulong(a.kv_off_hi) << 32) | ulong(a.kv_off_lo));
+    const ulong k_idx = kv_base + (ulong)slot_pos * stride_tok + (ulong)(hi * a.hd + tid);
+    const ulong v_idx = kv_base + (ulong)a.kv_cap * stride_tok + (ulong)slot_pos * stride_tok + (ulong)(hi * a.hd + tid);
+    KV[k_idx] = half(k_rot);
+    KV[v_idx] = half(A[a.v_off + m * stride_tok + hi * a.hd + tid]);
+}
+
+struct DfQkRopeBatchArgs {
+    uint q_off, k_off, qn_off, kn_off;
+    uint b_len, nh, nkv, hd;
+    float rope_theta, eps;
+    uint worker_pos0[8];
+};
+
+kernel void k_df_qk_rope_batch(
+    device const uchar * PB [[buffer(1)]],
+    device float * A [[buffer(2)]],
+    constant DfQkRopeBatchArgs & a [[buffer(5)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sh[32];
+    threadgroup float hbuf[128];
+    const uint h = gid.x;
+    const uint m = gid.y;
+    const uint w_idx = m / a.b_len;
+    const uint local_t = m - w_idx * a.b_len;
+    const uint pos = a.worker_pos0[w_idx] + local_t;
+    const bool is_q = (h < a.nh);
+    const uint hi = is_q ? h : (h - a.nh);
+    const uint stride_tok = (is_q ? a.nh : a.nkv) * a.hd;
+    device float * vec = A + (is_q ? a.q_off : a.k_off) + m * stride_tok + hi * a.hd;
+    device const float * w = (device const float *) (PB + (is_q ? a.qn_off : a.kn_off));
+
+    const float val = vec[tid];
+    const float ss = tg_sum(val * val, sh, sg, lane, a.hd / 32u);
+    hbuf[tid] = val * rsqrt(ss / float(a.hd) + a.eps) * w[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint half_d = a.hd >> 1;
+    const uint i = (tid < half_d) ? tid : (tid - half_d);
+    const float freq = pow(a.rope_theta, -float(2u * i) / float(a.hd));
+    const float ang = float(pos) * freq;
+    const float c = cos(ang), s = sin(ang);
+    const float x0 = hbuf[i], x1 = hbuf[i + half_d];
+    vec[tid] = (tid < half_d) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+}
+
+struct DfSdpaBatchArgs {
+    uint q_off, k_off, v_off, out_off, scratch_off;
+    uint kv_off_lo, kv_off_hi;
+    uint worker_stride_lo, worker_stride_hi;
+    uint kv_cap, swa, b_len, n_workers, nh, nkv, hd, causal;
+    float scale;
+    uint worker_slots[8];
+    uint worker_pos0[8];
+    uint worker_min_valid[8];
+};
+
+// Grid: (nkv, n_workers * (b_len / 2), DF_SPLITS), TG = 2 * gqa * 32
+kernel void k_df_sdpa_splitk_batch(
+    device float * A [[buffer(2)]],
+    device const half * KV [[buffer(3)]],
+    constant DfSdpaBatchArgs & a [[buffer(5)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half sk[4u * 128u];
+    threadgroup half sv[4u * 128u];
+    const uint gqa = a.nh / a.nkv;
+    const uint kvh = gid.x;
+    const uint pairs_per_w = (a.b_len + 1u) >> 1;
+    const uint w_idx = gid.y / pairs_per_w;
+    const uint local_pair = gid.y - w_idx * pairs_per_w;
+    const uint sp = gid.z;
+    const uint pt = uint(sg) / gqa;
+    const uint gh = uint(sg) - pt * gqa;
+    const uint local_t = local_pair * 2u + pt;
+    const uint m_row = w_idx * a.b_len + local_t;
+    const uint h = kvh * gqa + gh;
+    const bool t_valid = (w_idx < a.n_workers) && (local_t < a.b_len);
+
+    float4 qd = float4(0.0f);
+    if (t_valid) {
+        const uint q_base = m_row * (a.nh * 128u) + h * 128u + lane * 4u;
+        qd = *(device const float4 *) (A + a.q_off + q_base) * a.scale;
+    }
+
+    const uint w_pos0 = a.worker_pos0[w_idx];
+    const uint w_min_valid = a.worker_min_valid[w_idx];
+    const uint w_slot = a.worker_slots[w_idx];
+    const uint pair_pos0 = w_pos0 + local_pair * 2u;
+    const uint min_start = max((pair_pos0 >= a.swa) ? (pair_pos0 - a.swa + 1u) : 0u, w_min_valid);
+    const uint start_p_t = max(((w_pos0 + local_t) >= a.swa) ? (w_pos0 + local_t - a.swa + 1u) : 0u, w_min_valid);
+    const uint hist_len = (w_pos0 > min_start) ? (w_pos0 - min_start) : 0u;
+    const uint p0 = min_start + (sp * hist_len) / DF_SPLITS;
+    const uint p1 = min_start + ((sp + 1u) * hist_len) / DF_SPLITS;
+
+    const ulong worker_stride = (ulong(a.worker_stride_hi) << 32) | ulong(a.worker_stride_lo);
+    const ulong kv_base = (ulong)w_slot * worker_stride + ((ulong(a.kv_off_hi) << 32) | ulong(a.kv_off_lo));
+    const ulong stride_pos = (ulong)(a.nkv * 128u);
+    const ulong v_slab = kv_base + (ulong)a.kv_cap * stride_pos;
+
+    float m_max = -1e30f, l_sum = 0.0f;
+    float4 acc = float4(0.0f);
+
+    const uint tg_sz = 2u * gqa * 32u;
+    for (uint p = p0; p < p1; p += 4u) {
+        const uint cnt = min(4u, p1 - p);
+        const uint total_h4 = cnt * 32u;
+        for (uint idx = uint(tid); idx < total_h4; idx += tg_sz) {
+            const uint c = idx >> 5;
+            const uint e4 = (idx & 31u) * 4u;
+            const uint slot_p = (p + c) % a.kv_cap;
+            const ulong off_kv = (ulong)slot_p * stride_pos + (ulong)(kvh * 128u + e4);
+            *(threadgroup half4 *) (sk + c * 128u + e4) = *(device const half4 *) (KV + kv_base + off_kv);
+            *(threadgroup half4 *) (sv + c * 128u + e4) = *(device const half4 *) (KV + v_slab + off_kv);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (t_valid) {
+            for (uint c = 0; c < cnt; c++) {
+                if (p + c < start_p_t) continue;
+                const float4 kd = float4(*(threadgroup const half4 *) (sk + c * 128u + lane * 4u));
+                const float score = simd_sum(dot(qd, kd));
+                const float4 vd = float4(*(threadgroup const half4 *) (sv + c * 128u + lane * 4u));
+                const float m_new = (l_sum > 0.0f) ? max(m_max, score) : score;
+                const float alpha = (l_sum > 0.0f) ? exp(m_max - m_new) : 0.0f;
+                const float beta  = exp(score - m_new);
+                acc = acc * alpha + beta * vd;
+                l_sum = l_sum * alpha + beta;
+                m_max = m_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (t_valid && sp == DF_SPLITS - 1u) {
+        const uint j_end = a.causal ? (local_t + 1u) : a.b_len;
+        const uint blk_base = w_idx * a.b_len;
+        for (uint j = 0; j < j_end; j++) {
+            const uint off_blk = (blk_base + j) * (a.nkv * 128u) + kvh * 128u + lane * 4u;
+            const float4 kd = *(device const float4 *) (A + a.k_off + off_blk);
+            const float score = simd_sum(dot(qd, kd));
+            const float4 vd = *(device const float4 *) (A + a.v_off + off_blk);
+            const float m_new = (l_sum > 0.0f) ? max(m_max, score) : score;
+            const float alpha = (l_sum > 0.0f) ? exp(m_max - m_new) : 0.0f;
+            const float beta  = exp(score - m_new);
+            acc = acc * alpha + beta * vd;
+            l_sum = l_sum * alpha + beta;
+            m_max = m_new;
+        }
+    }
+
+    if (t_valid) {
+        const ulong rec = (ulong(m_row * a.nh + h) * DF_SPLITS + sp) * 132u;
+        device float * dst = A + a.scratch_off + rec;
+        if (lane == 0) { dst[0] = m_max; dst[1] = l_sum; }
+        *(device float4 *) (dst + 4u + lane * 4u) = acc;
+    }
+}
+
+// Grid: (nh, n_workers * b_len, 1), TG = 32 -> writes half4 directly to A.half_buf!
+kernel void k_df_sdpa_reduce_batch(
+    device float * A [[buffer(2)]],
+    constant DfSdpaBatchArgs & a [[buffer(5)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    const uint h = gid.x;
+    const uint m_row = gid.y;
+    device const float * base = A + a.scratch_off + ulong(m_row * a.nh + h) * DF_SPLITS * 132u;
+
+    float g_max = -1e30f;
+    bool has_any = false;
+    for (uint s = 0; s < DF_SPLITS; s++) {
+        const float ls = base[s * 132u + 1u];
+        if (ls > 0.0f) {
+            const float ms = base[s * 132u];
+            g_max = has_any ? max(g_max, ms) : ms;
+            has_any = true;
+        }
+    }
+    float g_sum = 0.0f;
+    float4 g_acc = float4(0.0f);
+    for (uint s = 0; s < DF_SPLITS; s++) {
+        device const float * p = base + s * 132u;
+        const float ms = p[0], ls = p[1];
+        if (ls > 0.0f) {
+            const float w = exp(ms - g_max);
+            g_sum += ls * w;
+            g_acc += *(device const float4 *) (p + 4u + lane * 4u) * w;
+        }
+    }
+    const uint q_base = m_row * (a.nh * 128u) + h * 128u + lane * 4u;
+    *(device half4 *) (((device half *) (A + a.out_off)) + q_base) = half4(g_acc / max(g_sum, 1e-20f));
 }

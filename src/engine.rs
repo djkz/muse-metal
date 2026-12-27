@@ -49,6 +49,9 @@ const KERNELS: &[&str] = &[
     "k_lm_head_mt_q8_0",
     "k_lm_head_mt_q4k",
     "k_lm_head_mt_bf16",
+    "k_lm_head_mt64_q8_0",
+    "k_lm_head_mt64_q4k",
+    "k_lm_head_mt64_bf16",
     "k_logits_softcap",
     "k_f32_to_f16",
     "k_compact_tree_kv",
@@ -56,6 +59,7 @@ const KERNELS: &[&str] = &[
     "k_sdpa_swarm",
     "k_sdpa_swarm_tail_splitk",
     "k_sdpa_swarm_reduce",
+    "k_commit_swarm_tree_kv",
 ];
 
 #[repr(C)] struct EmbedBatchArgs { emb_lo: u32, emb_hi: u32, row_bytes: u32, ty: u32, out_off: u32, eps: f32 }
@@ -104,21 +108,36 @@ const KERNELS: &[&str] = &[
 #[repr(C)] struct SwarmQkArgs {
     q_off: u32, k_off: u32, v_off: u32, qn_off: u32, kn_off: u32, qh_off: u32,
     swarm_off_lo: u32, swarm_off_hi: u32,
-    prefix_len: u32, layer_tail: u32, layer_stride: u32, m_stride: u32, is_swa: u32,
+    spec_off_lo: u32, spec_off_hi: u32,
+    prefix_len: u32, layer_tail: u32, layer_stride: u32, m_stride: u32, is_swa: u32, tree_k: u32,
     rope_theta: f32, eps: f32, scale: f32,
     slot_ids: [u32; 64],
     worker_steps: [u32; 64],
+    tree_depth: [u32; 64],
 }
 #[repr(C)] struct SwarmSdpaArgs {
     q_off: u32, gate_off: u32, out_off: u32, scratch_off: u32,
     qh_off: u32, tail_scratch_off: u32,
     kv_off_lo: u32, kv_off_hi: u32,
     swarm_off_lo: u32, swarm_off_hi: u32,
+    spec_off_lo: u32, spec_off_hi: u32,
     kv_cap: u32, kv_stride: u32, prefix_len: u32, layer_tail: u32, layer_stride: u32,
-    n_splits: u32, n_tail_splits: u32, m_stride: u32, is_swa: u32, out_half: u32,
+    n_splits: u32, n_tail_splits: u32, m_stride: u32, is_swa: u32, out_half: u32, tree_k: u32,
     scale: f32,
     slot_ids: [u32; 64],
     worker_steps: [u32; 64],
+    tree_depth: [u32; 64],
+    tree_mask: [u32; 64],
+}
+#[repr(C)] #[derive(Clone, Copy)] struct CommitSwarmLayer {
+    swarm_off_lo: u32, swarm_off_hi: u32, layer_tail: u32, layer_stride: u32, is_swa: u32,
+}
+#[repr(C)] struct CommitSwarmArgs {
+    n_commit: u32, n_layers: u32,
+    src_rows: [u32; 64],
+    dst_slots: [u32; 64],
+    dst_steps: [u32; 64],
+    layers: [CommitSwarmLayer; 64],
 }
 
 /// Elastic shared-prefix multi-worker swarm state (up to `MAX_BATCH = 64` parallel Muse-30B workers!).
@@ -265,6 +284,7 @@ pub struct MuseEngine {
     logits_buf: Buf,
     toks_buf: Buf,
     pub tap_buf: Buf,
+    spec_kv_buf: Buf,
     pub gpu: Gpu,
     pub gguf: Gguf,
     p_embed: Pso,
@@ -291,6 +311,9 @@ pub struct MuseEngine {
     p_lm_q8: Pso,
     p_lm_q4k: Pso,
     p_lm_bf16: Pso,
+    p_lm64_q8: Pso,
+    p_lm64_q4k: Pso,
+    p_lm64_bf16: Pso,
     p_softcap: Pso,
     p_cast_f16: Pso,
     p_compact_kv: Pso,
@@ -298,6 +321,7 @@ pub struct MuseEngine {
     p_sdpa_swarm: Pso,
     p_sdpa_swarm_tail_splitk: Pso,
     p_sdpa_swarm_reduce: Pso,
+    p_commit_swarm_tree_kv: Pso,
     layers: Vec<Layer>,
     pub emb: WRef,
     pub out_w: WRef,
@@ -411,8 +435,9 @@ impl MuseEngine {
         let logits_buf = gpu.buffer(MAX_VERIFY * n_vocab * 4);
         let toks_buf = gpu.buffer(MAX_BATCH * 4);
         let tap_buf = gpu.buffer(DFLASH_TAPS.len() * MAX_BATCH * E * 4);
+        let spec_kv_buf = gpu.buffer(n_layer * 2 * MAX_BATCH * KV_DIM * 2);
         // Pin ONLY fixed resident buffers (NEVER lazy 13.1 GiB 1M kv_buf!)
-        gpu.set_resident(&[&w_buf, &pb_buf, &a_buf, &logits_buf, &toks_buf, &tap_buf]);
+        gpu.set_resident(&[&w_buf, &pb_buf, &a_buf, &logits_buf, &toks_buf, &tap_buf, &spec_kv_buf]);
 
         let p_embed = gpu.pso("k_embed_batch");
         let p_rmsnorm = gpu.pso("k_rmsnorm_batch");
@@ -438,6 +463,9 @@ impl MuseEngine {
         let p_lm_q8 = gpu.pso("k_lm_head_mt_q8_0");
         let p_lm_q4k = gpu.pso("k_lm_head_mt_q4k");
         let p_lm_bf16 = gpu.pso("k_lm_head_mt_bf16");
+        let p_lm64_q8 = gpu.pso("k_lm_head_mt64_q8_0");
+        let p_lm64_q4k = gpu.pso("k_lm_head_mt64_q4k");
+        let p_lm64_bf16 = gpu.pso("k_lm_head_mt64_bf16");
         let p_softcap = gpu.pso("k_logits_softcap");
         let p_cast_f16 = gpu.pso("k_f32_to_f16");
         let p_compact_kv = gpu.pso("k_compact_tree_kv");
@@ -445,10 +473,11 @@ impl MuseEngine {
         let p_sdpa_swarm = gpu.pso("k_sdpa_swarm");
         let p_sdpa_swarm_tail_splitk = gpu.pso("k_sdpa_swarm_tail_splitk");
         let p_sdpa_swarm_reduce = gpu.pso("k_sdpa_swarm_reduce");
+        let p_commit_swarm_tree_kv = gpu.pso("k_commit_swarm_tree_kv");
 
         let n_global = layers.iter().filter(|l| !l.is_swa).count();
         eprintln!(
-            "[muse-metal v6.5] loaded {} ({:.2} GiB mmap, {} layers: {} SWA-{}(cap={}) + {} Global NoPE, KV {:.2} GiB @ cap={} / max_ctx={}, GPU alloc={:.2}/{:.2} GiB) in {:.1}ms",
+            "[muse-metal v6.6] loaded {} ({:.2} GiB mmap, {} layers: {} SWA-{}(cap={}) + {} Global NoPE, KV {:.2} GiB @ cap={} / max_ctx={}, GPU alloc={:.2}/{:.2} GiB) in {:.1}ms",
             path,
             gguf.file_len as f64 / (1024.0 * 1024.0 * 1024.0),
             n_layer,
@@ -465,12 +494,12 @@ impl MuseEngine {
         );
 
         Ok(Self {
-            w_buf, pb_buf, a_buf, kv_buf, logits_buf, toks_buf, tap_buf, gpu, gguf,
+            w_buf, pb_buf, a_buf, kv_buf, logits_buf, toks_buf, tap_buf, spec_kv_buf, gpu, gguf,
             p_embed, p_rmsnorm, p_rmsnorm_pair, p_gemm, p_gemm_q8, p_gemm_q5, p_gemm_q4k, p_gemm_bf16,
             p_gemm64_q8, p_gemm64_q5, p_gemm64_q4k, p_gemm64_bf16,
             p_qk_rope_kv, p_sdpa_gated, p_sdpa_splitk, p_sdpa_reduce, p_sdpa_gqa_splitk, p_sdpa_gqa_reduce,
-            p_swiglu, p_copy_tap, p_lm_head, p_lm_q8, p_lm_q4k, p_lm_bf16, p_softcap, p_cast_f16, p_compact_kv,
-            p_qk_rope_swarm, p_sdpa_swarm, p_sdpa_swarm_tail_splitk, p_sdpa_swarm_reduce,
+            p_swiglu, p_copy_tap, p_lm_head, p_lm_q8, p_lm_q4k, p_lm_bf16, p_lm64_q8, p_lm64_q4k, p_lm64_bf16, p_softcap, p_cast_f16, p_compact_kv,
+            p_qk_rope_swarm, p_sdpa_swarm, p_sdpa_swarm_tail_splitk, p_sdpa_swarm_reduce, p_commit_swarm_tree_kv,
             layers, emb, out_w, out_norm_off, n_vocab, max_ctx, global_kv_cap, kv_bytes, pos: 0,
             max_written_pos: 0, swa_valid_from: 0, valid_logits: 0, valid_taps: 0,
             fail_kv_grow: false, fail_swarm_grow: false, fail_ckpt_alloc: false, model_sha256: None,
@@ -1420,12 +1449,15 @@ impl MuseEngine {
     /// Chunked `M <= 64` Metal 4 TensorOps append for one worker's private tokens into `SWARM_KV[slot, cur..cur+len)`.
     /// Works for BOTH initial suffix (`cur == 0`) AND resumable multi-turn tool-result appends (`cur > 0`),
     /// preserving `[0..prefix_len)` and restoring `base_ckpt` afterward so `self.kv_buf` stays clean!
-    pub fn append_swarm_tokens(
+    /// When `on_chunk` is `Some`, captures DFlash-2 residual taps `[2,14,26,38,50]` for each chunk so the caller
+    /// can keep per-worker draft KV rings 100% warm across non-empty suffixes and multi-turn appends!
+    pub fn append_swarm_tokens_with_taps(
         &mut self,
         swarm: &mut SwarmState,
         slot: usize,
         tokens: &[u32],
         base_ckpt: &MusePromptCheckpoint,
+        mut on_chunk: Option<&mut dyn FnMut(&Buf, usize, usize)>,
     ) -> Option<Vec<f32>> {
         if slot >= swarm.max_workers || tokens.is_empty() || !base_ckpt.is_valid() || base_ckpt.pos != swarm.prefix_len {
             return None;
@@ -1448,11 +1480,32 @@ impl MuseEngine {
         if !self.stage_swarm_slot_in(swarm, slot, base_ckpt, len) {
             return None;
         }
-        self.prefill(tokens, MAX_BATCH);
+        let capture = on_chunk.is_some();
+        let mut off = 0usize;
+        while off < len {
+            let end = (off + MAX_BATCH).min(len);
+            let is_last = end == len;
+            let p0 = self.pos;
+            self.forward_batch(&tokens[off..end], u8::from(is_last), capture);
+            if let Some(cb) = on_chunk.as_deref_mut() {
+                cb(&self.tap_buf, p0, end - off);
+            }
+            off = end;
+        }
         let logits = self.logits().to_vec();
         self.export_swarm_slot_out(swarm, slot, cur_step, new_step);
         self.restore_checkpoint(base_ckpt);
         Some(logits)
+    }
+
+    pub fn append_swarm_tokens(
+        &mut self,
+        swarm: &mut SwarmState,
+        slot: usize,
+        tokens: &[u32],
+        base_ckpt: &MusePromptCheckpoint,
+    ) -> Option<Vec<f32>> {
+        self.append_swarm_tokens_with_taps(swarm, slot, tokens, base_ckpt, None)
     }
 
     /// Chunked `M <= 64` Metal 4 TensorOps prefill for one worker's initial suffix into `SWARM_KV[slot, 0..len)`.
@@ -1472,41 +1525,27 @@ impl MuseEngine {
         self.forward_swarm_step_slots(swarm, &slots, tokens, None);
     }
 
-    /// Execute ONE synchronized forward step for `m = active_slots.len()` active swarm workers (`1..=max_workers`)
-    /// using Hydragen Metal 4 TensorOps (`k_sdpa_gqa_splitk` + `k_sdpa_swarm_reduce`) over the shared prefix `[0..prefix_len)`
-    /// with per-worker heterogeneous `worker_steps[64]` and zero-copy elastic `slot_ids[64]` compaction!
-    pub fn forward_swarm_step_slots(
+    /// Shared Metal 4 swarm forward pass used by BOTH bare `forward_swarm_step_slots` (`tree_k == 0`)
+    /// and batched multi-tree `forward_swarm_tree_verify` (`tree_k > 0`, writing speculative KV into `SPEC_KV`).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_swarm_core(
         &self,
-        swarm: &mut SwarmState,
-        active_slots: &[u32],
+        swarm: &SwarmState,
+        logits_buf: &Buf,
         tokens: &[u32],
+        slot_ids: [u32; 64],
+        worker_steps: [u32; 64],
+        eff_steps: [u32; 64],
+        tree_depth: [u32; 64],
+        tree_mask: [u32; 64],
+        tree_k: usize,
+        min_active_step: usize,
+        max_active_step: usize,
+        capture_taps: bool,
         force_hydragen: Option<bool>,
+        label: &str,
     ) {
         let m = tokens.len();
-        assert!(m >= 1 && m <= swarm.max_workers && active_slots.len() == m);
-        let mut slot_ids = [0u32; 64];
-        let mut worker_steps = [0u32; 64];
-        let mut seen_mask = 0u64;
-        let mut min_active_step = usize::MAX;
-        let mut max_active_step = 0usize;
-        for (i, &s) in active_slots.iter().enumerate() {
-            assert!((s as usize) < swarm.max_workers, "slot {s} >= max_workers {}", swarm.max_workers);
-            assert!((seen_mask & (1u64 << s)) == 0, "duplicate active slot {s}");
-            seen_mask |= 1u64 << s;
-            let st = swarm.worker_steps[s as usize];
-            assert!(st < swarm.max_tail, "swarm worker {s} step {st} >= max_tail {}", swarm.max_tail);
-            min_active_step = min_active_step.min(st);
-            max_active_step = max_active_step.max(st);
-            slot_ids[i] = s;
-            worker_steps[i] = st as u32;
-        }
-        if max_active_step >= swarm.global_cap {
-            assert!(self.try_grow_swarm(swarm, max_active_step), "failed growing SwarmState KV beyond {} tokens", swarm.global_cap);
-        }
-        for &tok in tokens {
-            assert!((tok as usize) < self.n_vocab, "token id {tok} >= vocab {}", self.n_vocab);
-        }
-
         unsafe {
             let dst = self.toks_buf.contents().as_ptr() as *mut u32;
             std::ptr::copy_nonoverlapping(tokens.as_ptr(), dst, m);
@@ -1518,9 +1557,10 @@ impl MuseEngine {
         enc.buf(&self.pb_buf, 0, 1);
         enc.buf(&self.a_buf, 0, 2);
         enc.buf(&self.kv_buf, 0, 3);
-        enc.buf(&swarm.logits_buf, 0, 4);
+        enc.buf(logits_buf, 0, 4);
         enc.buf(&self.toks_buf, 0, 6);
         enc.buf(&swarm.kv_buf, 0, 7);
+        enc.buf(&self.spec_kv_buf, 0, 8);
 
         let (norm_out, norm_mode) = if m > 1 { (A_HALF, 2u32) } else { (A_NORM, 0u32) };
         enc.pso(&self.p_embed);
@@ -1542,10 +1582,22 @@ impl MuseEngine {
         let scale = 1.0f32 / (HD as f32).sqrt();
         let n_layers = self.layers.len();
         let min_cur_pos = swarm.prefix_len + min_active_step;
-        let tree_depth = [0u32; 16];
-        let tree_mask = [0u32; 16];
+        let zero16 = [0u32; 16];
 
         for (il, l) in self.layers.iter().enumerate() {
+            if capture_taps {
+                if let Some(ti) = DFLASH_TAPS.iter().position(|&t| t == il) {
+                    let n = m * E;
+                    enc.buf(&self.tap_buf, 0, 7);
+                    enc.pso(&self.p_copy_tap);
+                    enc.bytes(&CopyTapArgs {
+                        src_off: A_H, m_tokens: m as u32, tap_idx: ti as u32, n_taps: DFLASH_TAPS.len() as u32,
+                    }, 5);
+                    enc.dispatch((n.div_ceil(256), 1, 1), 256);
+                    enc.buf(&swarm.kv_buf, 0, 7);
+                }
+            }
+
             for (w, out_off) in [(l.wq, A_Q), (l.wk, A_K), (l.wv, A_V), (l.wgate, A_GATE)] {
                 self.dispatch_gemm(&enc, w, A_NORM, out_off, m);
             }
@@ -1553,17 +1605,19 @@ impl MuseEngine {
 
             let start_p = if l.is_swa && min_cur_pos >= SWA { min_cur_pos - SWA + 1 } else { 0 };
             let prefix_span = swarm.prefix_len.saturating_sub(start_p);
-            let tail_span = if l.is_swa { (max_active_step + 1).min(SWA) } else { max_active_step + 1 };
+            let raw_tail = if tree_k > 0 { max_active_step } else { max_active_step + 1 };
+            let tail_span = if l.is_swa { raw_tail.min(SWA) } else { raw_tail };
             let use_hydragen = match force_hydragen {
                 Some(b) => prefix_span > 0 && b,
                 None => prefix_span >= 256,
             };
             let use_tail_splitk = match force_hydragen {
-                Some(b) => b,
+                Some(b) => tail_span > 0 && b,
                 None => tail_span >= 256,
             };
             let m_stride = if use_hydragen || use_tail_splitk { (m + 1) & !1 } else { 0 };
             let sw_off = swarm.layer_kv_off_halves[il];
+            let spec_off = if tree_k > 0 { (il as u64) * 2u64 * (MAX_BATCH as u64) * (KV_DIM as u64) } else { 0 };
             let lt = swarm.layer_tail[il] as u32;
             let lstride = (swarm.layer_tail[il] + 64) as u32;
 
@@ -1571,9 +1625,11 @@ impl MuseEngine {
             enc.bytes(&SwarmQkArgs {
                 q_off: A_Q, k_off: A_K, v_off: A_V, qn_off: l.q_norm_off, kn_off: l.k_norm_off, qh_off: A_QH,
                 swarm_off_lo: sw_off as u32, swarm_off_hi: (sw_off >> 32) as u32,
+                spec_off_lo: spec_off as u32, spec_off_hi: (spec_off >> 32) as u32,
                 prefix_len: swarm.prefix_len as u32, layer_tail: lt, layer_stride: lstride,
-                m_stride: m_stride as u32, is_swa: u32::from(l.is_swa),
-                rope_theta: self.rope_theta, eps: self.rms_eps, scale, slot_ids, worker_steps,
+                m_stride: m_stride as u32, is_swa: u32::from(l.is_swa), tree_k: tree_k as u32,
+                rope_theta: self.rope_theta, eps: self.rms_eps, scale,
+                slot_ids, worker_steps, tree_depth,
             }, 5);
             enc.dispatch((NH + NKV, m, 1), HD);
             enc.barrier();
@@ -1602,10 +1658,11 @@ impl MuseEngine {
                     qh_off: A_QH, tail_scratch_off,
                     kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
                     swarm_off_lo: sw_off as u32, swarm_off_hi: (sw_off >> 32) as u32,
+                    spec_off_lo: spec_off as u32, spec_off_hi: (spec_off >> 32) as u32,
                     kv_cap: l.kv_cap, kv_stride: l.kv_stride, prefix_len: swarm.prefix_len as u32,
                     layer_tail: lt, layer_stride: lstride, n_splits: n_splits as u32, n_tail_splits: n_tail_splits as u32,
-                    m_stride: m_stride as u32, is_swa: u32::from(l.is_swa), out_half: u32::from(m > 1),
-                    scale, slot_ids, worker_steps,
+                    m_stride: m_stride as u32, is_swa: u32::from(l.is_swa), out_half: u32::from(m > 1), tree_k: tree_k as u32,
+                    scale, slot_ids, worker_steps, tree_depth, tree_mask,
                 };
                 if use_hydragen {
                     enc.pso(&self.p_sdpa_gqa_splitk);
@@ -1614,7 +1671,8 @@ impl MuseEngine {
                         kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
                         kv_cap: l.kv_cap, kv_stride: l.kv_stride, pos0: swarm.prefix_len as u32,
                         m_tokens: m as u32, n_splits: n_splits as u32, is_swa: u32::from(l.is_swa),
-                        m_stride: m_stride as u32, scale, tree_mode: 2, tree_depth, tree_mask, worker_steps,
+                        m_stride: m_stride as u32, scale, tree_mode: 2,
+                        tree_depth: zero16, tree_mask: zero16, worker_steps: eff_steps,
                     }, 5);
                     enc.dispatch((NKV, m_pairs, n_splits), 128);
                 }
@@ -1635,10 +1693,11 @@ impl MuseEngine {
                     qh_off: A_QH, tail_scratch_off: A_SPLIT,
                     kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
                     swarm_off_lo: sw_off as u32, swarm_off_hi: (sw_off >> 32) as u32,
+                    spec_off_lo: spec_off as u32, spec_off_hi: (spec_off >> 32) as u32,
                     kv_cap: l.kv_cap, kv_stride: l.kv_stride, prefix_len: swarm.prefix_len as u32,
                     layer_tail: lt, layer_stride: lstride, n_splits: 0, n_tail_splits: 0,
-                    m_stride: 0, is_swa: u32::from(l.is_swa), out_half: u32::from(m > 1),
-                    scale, slot_ids, worker_steps,
+                    m_stride: 0, is_swa: u32::from(l.is_swa), out_half: u32::from(m > 1), tree_k: tree_k as u32,
+                    scale, slot_ids, worker_steps, tree_depth, tree_mask,
                 }, 5);
                 enc.dispatch((NH, m, 1), 32);
             }
@@ -1691,6 +1750,14 @@ impl MuseEngine {
         if m == 1 {
             enc.pso(&self.p_lm_head);
             enc.dispatch(((self.out_w.rows as usize).div_ceil(16), 1, 1), 128);
+        } else if m > 16 {
+            let pso = match self.out_w.ty {
+                T_Q8_0 => &self.p_lm64_q8,
+                T_Q4_K => &self.p_lm64_q4k,
+                _ => &self.p_lm64_bf16,
+            };
+            enc.pso(pso);
+            enc.dispatch(((self.out_w.rows as usize).div_ceil(32), m.div_ceil(64), 1), 128);
         } else {
             let pso = match self.out_w.ty {
                 T_Q8_0 => &self.p_lm_q8,
@@ -1703,11 +1770,208 @@ impl MuseEngine {
 
         enc.end();
         cb.commit();
-        wait_ok(&cb, "forward_swarm_step_slots");
+        wait_ok(&cb, label);
+    }
+
+    /// Execute ONE synchronized forward step for `m = active_slots.len()` active swarm workers (`1..=max_workers`)
+    /// using Hydragen Metal 4 TensorOps (`k_sdpa_gqa_splitk` + `k_sdpa_swarm_reduce`) over the shared prefix `[0..prefix_len)`
+    /// with per-worker heterogeneous `worker_steps[64]` and zero-copy elastic `slot_ids[64]` compaction!
+    pub fn forward_swarm_step_slots(
+        &self,
+        swarm: &mut SwarmState,
+        active_slots: &[u32],
+        tokens: &[u32],
+        force_hydragen: Option<bool>,
+    ) {
+        let m = tokens.len();
+        assert!(m >= 1 && m <= swarm.max_workers && active_slots.len() == m);
+        let mut slot_ids = [0u32; 64];
+        let mut worker_steps = [0u32; 64];
+        let mut seen_mask = 0u64;
+        let mut min_active_step = usize::MAX;
+        let mut max_active_step = 0usize;
+        for (i, &s) in active_slots.iter().enumerate() {
+            assert!((s as usize) < swarm.max_workers, "slot {s} >= max_workers {}", swarm.max_workers);
+            assert!((seen_mask & (1u64 << s)) == 0, "duplicate active slot {s}");
+            seen_mask |= 1u64 << s;
+            let st = swarm.worker_steps[s as usize];
+            assert!(st < swarm.max_tail, "swarm worker {s} step {st} >= max_tail {}", swarm.max_tail);
+            min_active_step = min_active_step.min(st);
+            max_active_step = max_active_step.max(st);
+            slot_ids[i] = s;
+            worker_steps[i] = st as u32;
+        }
+        if max_active_step >= swarm.global_cap {
+            assert!(self.try_grow_swarm(swarm, max_active_step), "failed growing SwarmState KV beyond {} tokens", swarm.global_cap);
+        }
+        for &tok in tokens {
+            assert!((tok as usize) < self.n_vocab, "token id {tok} >= vocab {}", self.n_vocab);
+        }
+
+        self.forward_swarm_core(
+            swarm, &swarm.logits_buf, tokens, slot_ids, worker_steps, worker_steps,
+            [0u32; 64], [0u32; 64], 0, min_active_step, max_active_step, false, force_hydragen,
+            "forward_swarm_step_slots",
+        );
         for &s in active_slots {
             swarm.worker_steps[s as usize] += 1;
         }
         swarm.active_m = m;
+    }
+
+    /// Verify `B = active_slots.len()` (`1..=4`) worker-local speculative trees (`tree_k` nodes each, `M = B * tree_k <= 64`)
+    /// in ONE Metal 4 forward pass! Speculative `(K, V)` are written ONLY to the 3.25 MiB `self.spec_kv_buf`
+    /// scratch (leaving `swarm.kv_buf` and its 2048-token SWA ring 100% untouched!), DFlash-2 taps `[2,14,26,38,50]`
+    /// are captured into `self.tap_buf`, and all `M` logit rows are written to `verify_logits_buf`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_swarm_tree_verify(
+        &mut self,
+        swarm: &SwarmState,
+        verify_logits_buf: &Buf,
+        active_slots: &[u32],
+        trees: &[crate::dflash2::DraftTree],
+        tree_k: usize,
+        force_hydragen: Option<bool>,
+    ) {
+        let nw = active_slots.len();
+        assert!(nw >= 1 && nw <= 4 && trees.len() == nw);
+        assert!(tree_k >= 2 && tree_k <= 16 && nw * tree_k <= MAX_BATCH);
+        let m = nw * tree_k;
+        assert!(verify_logits_buf.length() >= m * self.n_vocab * 4);
+
+        let mut slot_ids = [0u32; 64];
+        let mut worker_steps = [0u32; 64];
+        let mut eff_steps = [0u32; 64];
+        let mut tree_depth = [0u32; 64];
+        let mut tree_mask = [0u32; 64];
+        let mut toks = [0u32; 64];
+        let mut seen_mask = 0u64;
+        let mut min_active_step = usize::MAX;
+        let mut max_active_step = 0usize;
+
+        for (wi, &s) in active_slots.iter().enumerate() {
+            let su = s as usize;
+            assert!(su < swarm.max_workers, "slot {s} >= max_workers {}", swarm.max_workers);
+            assert!((seen_mask & (1u64 << s)) == 0, "duplicate active slot {s}");
+            seen_mask |= 1u64 << s;
+            let st = swarm.worker_steps[su];
+            assert!(
+                st + tree_k <= swarm.max_tail && swarm.prefix_len + st + tree_k <= self.max_ctx,
+                "tree verify overflow slot {s} step {st} + {tree_k}"
+            );
+            assert_eq!(trees[wi].toks.len(), tree_k, "worker {wi} tree len != {tree_k}");
+            min_active_step = min_active_step.min(st);
+            max_active_step = max_active_step.max(st);
+            for j in 0..tree_k {
+                let row = wi * tree_k + j;
+                let tid = trees[wi].toks[j];
+                assert!((tid as usize) < self.n_vocab, "token id {tid} >= vocab {}", self.n_vocab);
+                let d = trees[wi].depth[j];
+                assert!((d as usize) < tree_k, "invalid tree depth {d} >= {tree_k}");
+                toks[row] = tid;
+                slot_ids[row] = s;
+                worker_steps[row] = st as u32;
+                eff_steps[row] = (st as u32) + d;
+                tree_depth[row] = d;
+                tree_mask[row] = trees[wi].mask[j];
+            }
+        }
+
+        self.forward_swarm_core(
+            swarm, verify_logits_buf, &toks[..m], slot_ids, worker_steps, eff_steps,
+            tree_depth, tree_mask, tree_k, min_active_step, max_active_step, true, force_hydragen,
+            "forward_swarm_tree_verify",
+        );
+        self.valid_taps = m;
+    }
+
+    /// Commit ragged winning tree nodes across all active workers in ONE Metal dispatch (`SPEC_KV -> SWARM_KV`
+    /// with +64 SWA ring mirror across all 52 layers!), compact their captured `self.tap_buf` rows into
+    /// `[0..n_commit)` in-place, and advance `swarm.worker_steps[slot]` for every committed worker.
+    /// `src_rows` MUST be strictly ascending (`0..64`) and per-slot `dst_steps` MUST be contiguous from `swarm.worker_steps[slot]`.
+    pub fn commit_swarm_tree_kv(
+        &mut self,
+        swarm: &mut SwarmState,
+        src_rows: &[u32],
+        dst_slots: &[u32],
+        dst_steps: &[u32],
+    ) {
+        let n_commit = src_rows.len();
+        assert_eq!(dst_slots.len(), n_commit);
+        assert_eq!(dst_steps.len(), n_commit);
+        if n_commit == 0 {
+            self.valid_taps = 0;
+            return;
+        }
+        assert!(n_commit <= MAX_BATCH && self.valid_taps > 0);
+        for w in src_rows.windows(2) {
+            assert!(w[0] < w[1], "commit_swarm_tree_kv requires strictly ascending src_rows");
+        }
+        let mut expected_steps = swarm.worker_steps.clone();
+        let mut sr = [0u32; 64];
+        let mut ds = [0u32; 64];
+        let mut dp = [0u32; 64];
+        for i in 0..n_commit {
+            let r = src_rows[i] as usize;
+            let s = dst_slots[i] as usize;
+            let st = dst_steps[i] as usize;
+            assert!(r < self.valid_taps, "src_row {r} >= valid_taps {}", self.valid_taps);
+            assert!(s < swarm.max_workers, "dst_slot {s} >= max_workers {}", swarm.max_workers);
+            assert_eq!(st, expected_steps[s], "non-contiguous commit step {st} != expected {} for slot {s}", expected_steps[s]);
+            assert!(st < swarm.global_cap && st < swarm.max_tail, "commit step {st} out of bounds");
+            expected_steps[s] += 1;
+            sr[i] = src_rows[i];
+            ds[i] = dst_slots[i];
+            dp[i] = dst_steps[i];
+        }
+
+        let n_layers = self.layers.len();
+        assert!(n_layers <= 64);
+        let mut layers = [CommitSwarmLayer {
+            swarm_off_lo: 0, swarm_off_hi: 0, layer_tail: 0, layer_stride: 0, is_swa: 0,
+        }; 64];
+        for (il, l) in self.layers.iter().enumerate() {
+            let sw_off = swarm.layer_kv_off_halves[il];
+            layers[il] = CommitSwarmLayer {
+                swarm_off_lo: sw_off as u32,
+                swarm_off_hi: (sw_off >> 32) as u32,
+                layer_tail: swarm.layer_tail[il] as u32,
+                layer_stride: (swarm.layer_tail[il] + 64) as u32,
+                is_swa: u32::from(l.is_swa),
+            };
+        }
+
+        let cb = self.gpu.cmd();
+        let enc = Enc::new(&cb);
+        enc.buf(&swarm.kv_buf, 0, 7);
+        enc.buf(&self.spec_kv_buf, 0, 8);
+        enc.pso(&self.p_commit_swarm_tree_kv);
+        enc.bytes(&CommitSwarmArgs {
+            n_commit: n_commit as u32,
+            n_layers: n_layers as u32,
+            src_rows: sr,
+            dst_slots: ds,
+            dst_steps: dp,
+            layers,
+        }, 5);
+        enc.dispatch((n_layers, NKV, 1), HD);
+        enc.end();
+        cb.commit();
+        wait_ok(&cb, "commit_swarm_tree_kv");
+
+        // Compact `self.tap_buf` rows in-place (`src_rows` strictly ascending -> src >= dst, 100% race-free!)
+        let row_floats = DFLASH_TAPS.len() * E;
+        unsafe {
+            let base = self.tap_buf.contents().as_ptr() as *mut f32;
+            for (dst_i, &src_r) in src_rows.iter().enumerate() {
+                let src_i = src_r as usize;
+                if src_i != dst_i {
+                    std::ptr::copy_nonoverlapping(base.add(src_i * row_floats), base.add(dst_i * row_floats), row_floats);
+                }
+            }
+        }
+        swarm.worker_steps = expected_steps;
+        self.valid_taps = n_commit;
     }
 
     pub fn prefill(&mut self, tokens: &[u32], batch_size: usize) {
