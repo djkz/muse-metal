@@ -203,6 +203,128 @@ pub(crate) fn sample_logits(logits: &[f32], temp: f32, top_k: usize, top_p: f32,
     sample_from_dist(&dist, rng)
 }
 
+#[derive(Default)]
+struct PromptCache {
+    tokens: Vec<u32>,
+    eng_ckpt: MusePromptCheckpoint,
+    df_ckpt: DraftCheckpoint,
+}
+
+fn common_prefix_len(a: &[u32], b: &[u32], limit: usize) -> usize {
+    let n = a.len().min(b.len()).min(limit);
+    let mut i = 0usize;
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+/// Synchronize `eng` + `df` + `cached_tokens` to `prompt` using live KV or the 0.2ms SWA+DFlash2
+/// Turn-Start Checkpoint, then update the Turn-Start Checkpoint. Returns `(cached_prefix_len, prefill_ms)`.
+fn sync_prefix_kv(
+    prompt: &[u32],
+    eng: &mut MuseEngine,
+    df: &mut Option<DFlash2>,
+    cached_tokens: &mut Vec<u32>,
+    cache: &mut PromptCache,
+    need_last_logits: bool,
+) -> Result<(usize, f64), &'static str> {
+    let max_lcp = if need_last_logits { prompt.len().saturating_sub(1) } else { prompt.len() };
+    let lcp_cur = common_prefix_len(cached_tokens, prompt, max_lcp);
+    let can_reuse_cur = lcp_cur > 0
+        && eng.can_rewind(lcp_cur)
+        && df.as_ref().map_or(true, |d| d.can_rewind(lcp_cur));
+
+    let lcp_ckpt = common_prefix_len(&cache.tokens, prompt, max_lcp);
+    let ckpt_intact = !cache.tokens.is_empty()
+        && cache.eng_ckpt.pos == cache.tokens.len()
+        && cache.eng_ckpt.pos <= eng.pos
+        && cached_tokens.len() >= cache.tokens.len()
+        && cached_tokens[..cache.tokens.len()] == cache.tokens[..];
+    let can_reuse_ckpt = ckpt_intact
+        && lcp_ckpt > 0
+        && cache.eng_ckpt.can_rewind(lcp_ckpt)
+        && df.as_ref().map_or(true, |d| cache.df_ckpt.can_rewind(lcp_ckpt, d.swa, d.swa_cap));
+
+    let t_pre = Instant::now();
+    let start_idx = if can_reuse_cur && (!can_reuse_ckpt || lcp_cur >= lcp_ckpt) {
+        if !eng.try_grow_kv(prompt.len()) {
+            return Err("kv buffer allocation failed during prompt prefill");
+        }
+        if lcp_cur < eng.pos {
+            eng.rewind(lcp_cur);
+            if let Some(d) = df.as_mut() { d.rewind(lcp_cur); }
+            cached_tokens.truncate(lcp_cur);
+        }
+        lcp_cur
+    } else if can_reuse_ckpt {
+        if !eng.try_grow_kv(prompt.len()) {
+            return Err("kv buffer allocation failed during prompt prefill");
+        }
+        eng.restore_checkpoint(&cache.eng_ckpt);
+        if let Some(d) = df.as_mut() { d.restore_checkpoint(&cache.df_ckpt); }
+        if lcp_ckpt < cache.eng_ckpt.pos {
+            eng.rewind(lcp_ckpt);
+            if let Some(d) = df.as_mut() { d.rewind(lcp_ckpt); }
+        }
+        cached_tokens.clear();
+        cached_tokens.extend_from_slice(&cache.tokens[..lcp_ckpt]);
+        lcp_ckpt
+    } else {
+        eng.reset();
+        if let Some(d) = df.as_mut() { d.reset(); }
+        cached_tokens.clear();
+        cache.tokens.clear();
+        cache.eng_ckpt.clear();
+        cache.df_ckpt.clear();
+        // Reclaim unused Global NoPE KV headroom immediately on fresh prompt reset before prefilling!
+        let _ = eng.try_shrink_kv_to(prompt.len());
+        if !eng.try_grow_kv(prompt.len()) {
+            return Err("kv buffer allocation failed during prompt prefill");
+        }
+        0
+    };
+
+    let bs = engine::MAX_BATCH;
+    let mut p_off = start_idx;
+    let inject_start = df.as_ref().map_or(usize::MAX, |d| prompt.len().saturating_sub(d.swa_cap));
+    while p_off < prompt.len() {
+        let end = (p_off + bs).min(prompt.len());
+        let is_last = end == prompt.len();
+        let need_inject = df.is_some() && end > inject_start;
+        let p0 = eng.pos;
+        let lmode = if is_last && need_last_logits { 1 } else { 0 };
+        eng.forward_batch(&prompt[p_off..end], lmode, need_inject);
+        if let Some(d) = df.as_mut() {
+            if need_inject {
+                d.inject(&eng.tap_buf, p0, end - p_off);
+            } else {
+                d.skip_prefill(end - p_off);
+            }
+        }
+        p_off = end;
+    }
+    if start_idx < prompt.len() {
+        cached_tokens.extend_from_slice(&prompt[start_idx..]);
+    }
+    if cache.tokens != prompt || cache.eng_ckpt.pos != prompt.len() {
+        let eng_ok = eng.try_save_checkpoint(&mut cache.eng_ckpt);
+        let df_ok = match df.as_ref() {
+            Some(d) => eng_ok && d.try_save_checkpoint(&mut cache.df_ckpt),
+            None => eng_ok,
+        };
+        if df_ok {
+            cache.tokens.clear();
+            cache.tokens.extend_from_slice(prompt);
+        } else {
+            cache.tokens.clear();
+            cache.eng_ckpt.clear();
+            cache.df_ckpt.clear();
+        }
+    }
+    Ok((start_idx, t_pre.elapsed().as_secs_f64() * 1000.0))
+}
+
 pub fn serve(eng: &mut MuseEngine, mut df: Option<DFlash2>, port: u16, think_alpha: f32) {
     let tok = Tokenizer::load(&eng.gguf);
     let addr = format!("127.0.0.1:{port}");
@@ -213,14 +335,32 @@ pub fn serve(eng: &mut MuseEngine, mut df: Option<DFlash2>, port: u16, think_alp
     );
 
     let mut cached_tokens: Vec<u32> = Vec::new();
-    let mut ckpt_tokens: Vec<u32> = Vec::new();
-    let mut eng_ckpt = MusePromptCheckpoint::default();
-    let mut df_ckpt = DraftCheckpoint::default();
+    let mut cache = PromptCache::default();
+    let mut active_session: Option<ActiveSession> = None;
+    let mut next_session_id: u64 = 1;
 
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue; };
-        let _ = handle_conn(stream, eng, &mut df, &tok, &mut cached_tokens, &mut ckpt_tokens, &mut eng_ckpt, &mut df_ckpt, think_alpha);
+        let _ = handle_conn(
+            stream, eng, &mut df, &tok, &mut cached_tokens, &mut cache,
+            &mut active_session, &mut next_session_id, think_alpha,
+        );
     }
+}
+
+struct SessionSlotState {
+    committed_tokens: Vec<u32>,
+    rng: Rng,
+    initialized: bool,
+}
+
+struct ActiveSession {
+    session_id: u64,
+    prefix: Vec<u32>,
+    prefix_logits: Vec<f32>,
+    base_ckpt: MusePromptCheckpoint,
+    swarm: crate::engine::SwarmState,
+    slots: Vec<SessionSlotState>,
 }
 
 fn handle_conn(
@@ -229,9 +369,9 @@ fn handle_conn(
     df: &mut Option<DFlash2>,
     tok: &Tokenizer,
     cached_tokens: &mut Vec<u32>,
-    ckpt_tokens: &mut Vec<u32>,
-    eng_ckpt: &mut MusePromptCheckpoint,
-    df_ckpt: &mut DraftCheckpoint,
+    cache: &mut PromptCache,
+    active_session: &mut Option<ActiveSession>,
+    next_session_id: &mut u64,
     think_alpha: f32,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -284,126 +424,62 @@ fn handle_conn(
             write_resp(&mut stream, 200, &out)
         }
         ("POST", "/generate") => {
-            let resp = handle_generate(&body_str, eng, df, tok, cached_tokens, ckpt_tokens, eng_ckpt, df_ckpt, think_alpha);
+            let resp = handle_generate(&body_str, eng, df, tok, cached_tokens, cache, think_alpha);
             write_resp(&mut stream, 200, &resp)
         }
         ("POST", "/swarm_generate") => {
-            let resp = handle_swarm_generate(&body_str, eng, df, tok, cached_tokens, ckpt_tokens, eng_ckpt, df_ckpt);
+            let resp = handle_swarm_generate(&body_str, eng, df, tok, cached_tokens, cache, think_alpha);
+            write_resp(&mut stream, 200, &resp)
+        }
+        ("POST", "/session/open") => {
+            let resp = handle_session_open(&body_str, eng, df, cached_tokens, cache, active_session, next_session_id);
+            write_resp(&mut stream, 200, &resp)
+        }
+        ("POST", "/session/step") => {
+            let resp = handle_session_step(&body_str, eng, df, cached_tokens, cache, active_session);
+            write_resp(&mut stream, 200, &resp)
+        }
+        ("POST", "/session/drop_slot") => {
+            let resp = handle_session_drop_slot(&body_str, active_session);
+            write_resp(&mut stream, 200, &resp)
+        }
+        ("POST", "/session/close") => {
+            let resp = handle_session_close(&body_str, active_session);
             write_resp(&mut stream, 200, &resp)
         }
         _ => write_resp(&mut stream, 404, r#"{"error":"not found"}"#),
     }
 }
 
-fn handle_generate(
-    body: &str,
+struct SingleGenOut {
+    tokens: Vec<u32>,
+    cached_tokens: usize,
+    prefill_ms: f64,
+    decode_ms: f64,
+    rounds: usize,
+    mean_acc: f64,
+    think_lenient_hits: usize,
+    finish_reason: &'static str,
+}
+
+fn generate_single_core(
+    prompt: &[u32],
+    max_tokens: usize,
+    temp: f32,
+    top_p: f32,
+    top_k: usize,
+    min_p: f32,
+    seed: u64,
+    stop_tokens: &[u32],
     eng: &mut MuseEngine,
     df: &mut Option<DFlash2>,
     tok: &Tokenizer,
     cached_tokens: &mut Vec<u32>,
-    ckpt_tokens: &mut Vec<u32>,
-    eng_ckpt: &mut MusePromptCheckpoint,
-    df_ckpt: &mut DraftCheckpoint,
+    cache: &mut PromptCache,
     think_alpha: f32,
-) -> String {
-    let prompt = json_get_u32_array(body, "tokens").unwrap_or_default();
-    if prompt.is_empty() {
-        return r#"{"error":"empty tokens"}"#.to_string();
-    }
-    for &tid in &prompt {
-        if (tid as usize) >= eng.n_vocab {
-            return format!(r#"{{"error":"token id {tid} >= vocab {}"}}"#, eng.n_vocab);
-        }
-    }
-    if prompt.len() > eng.max_ctx {
-        return format!(r#"{{"error":"prompt_len {} exceeds max_ctx {}"}}"#, prompt.len(), eng.max_ctx);
-    }
-    let max_tokens = json_get_f64(body, "max_tokens").map(|v| v as usize).unwrap_or(eng.max_ctx - prompt.len());
-    let temp = json_get_f64(body, "temperature").map(|v| v as f32).unwrap_or(0.0);
-    let top_p = json_get_f64(body, "top_p").map(|v| v as f32).unwrap_or(0.95);
-    let top_k = json_get_f64(body, "top_k").map(|v| v as usize).unwrap_or(64);
-    let min_p = json_get_f64(body, "min_p").map(|v| v as f32).unwrap_or(0.05);
-    let seed = json_get_f64(body, "seed").map(|v| v as u64).unwrap_or(42);
-    let stop_tokens = json_get_u32_array(body, "stop_tokens").unwrap_or_else(|| vec![200001, 200008]);
-
+) -> Result<SingleGenOut, &'static str> {
     let max_gen = max_tokens.min(eng.max_ctx.saturating_sub(prompt.len()));
-
-    // Exact prefix KV + DFlash2 cache check with 0.5ms GPU-blitted Turn-Start Checkpoint fallback
-    // (prevents 88s-502s cold KV flushes whenever Jinja re-rendering diverges past SWA_CAP-SWA=513!).
-    let mut lcp_cur = 0usize;
-    let max_lcp_cur = cached_tokens.len().min(prompt.len().saturating_sub(1));
-    while lcp_cur < max_lcp_cur && cached_tokens[lcp_cur] == prompt[lcp_cur] {
-        lcp_cur += 1;
-    }
-    let can_reuse_cur = lcp_cur > 0
-        && eng.can_rewind(lcp_cur)
-        && df.as_ref().map_or(true, |d| d.can_rewind(lcp_cur));
-
-    let mut lcp_ckpt = 0usize;
-    let max_lcp_ckpt = ckpt_tokens.len().min(prompt.len().saturating_sub(1));
-    while lcp_ckpt < max_lcp_ckpt && ckpt_tokens[lcp_ckpt] == prompt[lcp_ckpt] {
-        lcp_ckpt += 1;
-    }
-    // Global NoPE layers are linear [0..pos) and intact at [0..eng_ckpt.pos) iff ckpt_tokens is a prefix of cached_tokens!
-    let ckpt_prefix_intact = !ckpt_tokens.is_empty()
-        && eng_ckpt.pos == ckpt_tokens.len()
-        && eng_ckpt.pos <= eng.pos
-        && cached_tokens.len() >= ckpt_tokens.len()
-        && cached_tokens[..ckpt_tokens.len()] == ckpt_tokens[..];
-    let can_reuse_ckpt = ckpt_prefix_intact
-        && lcp_ckpt > 0
-        && eng_ckpt.can_rewind(lcp_ckpt)
-        && df.as_ref().map_or(true, |d| df_ckpt.can_rewind(lcp_ckpt, d.swa, d.swa_cap));
-
-    let t_pre = Instant::now();
-    let start_idx = if can_reuse_cur && (!can_reuse_ckpt || lcp_cur >= lcp_ckpt) {
-        eng.rewind(lcp_cur);
-        if let Some(d) = df.as_mut() { d.rewind(lcp_cur); }
-        cached_tokens.truncate(lcp_cur);
-        lcp_cur
-    } else if can_reuse_ckpt {
-        eng.restore_checkpoint(eng_ckpt);
-        if let Some(d) = df.as_mut() { d.restore_checkpoint(df_ckpt); }
-        eng.rewind(lcp_ckpt);
-        if let Some(d) = df.as_mut() { d.rewind(lcp_ckpt); }
-        cached_tokens.clear();
-        cached_tokens.extend_from_slice(&ckpt_tokens[..lcp_ckpt]);
-        lcp_ckpt
-    } else {
-        eng.reset();
-        if let Some(d) = df.as_mut() { d.reset(); }
-        cached_tokens.clear();
-        ckpt_tokens.clear();
-        eng_ckpt.clear();
-        df_ckpt.clear();
-        0
-    };
-
-    let bs = engine::MAX_BATCH;
-    let mut p_off = start_idx;
-    let inject_start = df.as_ref().map_or(usize::MAX, |d| prompt.len().saturating_sub(d.swa_cap));
-    while p_off < prompt.len() {
-        let end = (p_off + bs).min(prompt.len());
-        let is_last = end == prompt.len();
-        let need_inject = df.is_some() && end > inject_start;
-        let p0 = eng.pos;
-        eng.forward_batch(&prompt[p_off..end], u8::from(is_last), need_inject);
-        if let Some(d) = df.as_mut() {
-            if need_inject {
-                d.inject(&eng.tap_buf, p0, end - p_off);
-            } else {
-                d.skip_prefill(end - p_off);
-            }
-        }
-        p_off = end;
-    }
-    cached_tokens.extend_from_slice(&prompt[start_idx..]);
-    // Save 0.5ms Turn-Start Checkpoint right after prompt prefill so long generations (>513 tok) never flush KV!
-    eng.save_checkpoint(eng_ckpt);
-    if let Some(d) = df.as_ref() { d.save_checkpoint(df_ckpt); }
-    ckpt_tokens.clear();
-    ckpt_tokens.extend_from_slice(&prompt);
-    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+    let (start_idx, prefill_ms) = sync_prefix_kv(prompt, eng, df, cached_tokens, cache, true)?;
 
     let mut rng = Rng::new(seed);
     let mut gen: Vec<u32> = Vec::new();
@@ -413,7 +489,7 @@ fn handle_generate(
     let mut rounds = 0usize;
     let mut total_acc = 0usize;
     let mut think_lenient_hits = 0usize;
-    let mut think_state = MuseThinkState::from_prompt(&prompt, tok);
+    let mut think_state = MuseThinkState::from_prompt(prompt, tok);
 
     if max_gen > 0 {
         let mut id_last = sample_logits(eng.logits(), temp, top_k, top_p, min_p, &mut rng);
@@ -425,17 +501,18 @@ fn handle_generate(
             let mut win_path: Vec<usize> = Vec::with_capacity(d.block_size);
             let mut win_lenient: Vec<bool> = Vec::with_capacity(d.block_size);
             let mut commit_path: Vec<usize> = Vec::with_capacity(d.block_size);
-            while gen.len() < max_gen && eng.pos + d.block_size <= eng.max_ctx {
+            while gen.len() < max_gen && eng.pos + d.block_size <= eng.max_ctx && finish_reason != "stop" {
                 let p0 = eng.pos;
-                // Dynamic 16-node speculative tree from ONE Pass-1 DFlash-2 forward pass:
-                // high-confidence code/JSON auto-degenerates into a 16-token linear chain;
-                // uncertain `<think>` turns reallocate dead tail slots into early-slot branches at ZERO extra verify cost!
+                if !eng.try_grow_kv(p0 + d.block_size) {
+                    // Fall through to scalar m=1 loop so remaining allocated KV slots can still finish!
+                    break;
+                }
                 let tree = d.draft_tree(&eng.w_buf, eng.emb, eng.out_w, id_last, p0);
                 eng.forward_batch_tree(&tree.toks, &tree.depth, &tree.mask, 2, true);
 
                 win_path.clear();
                 win_lenient.clear();
-                win_path.push(0); // node 0 = id_last (committed at p0)
+                win_path.push(0);
                 win_lenient.push(false);
                 let mut cur = 0usize;
                 let next_id: u32;
@@ -456,7 +533,6 @@ fn handle_generate(
                     let mut spec_state = think_state.clone();
                     loop {
                         let p_dist = target_dist(eng.logits_slot(cur), temp, top_k, top_p, min_p);
-                        // 100% exact lossless target draw first: if `y` is ANY child in the tree, accept losslessly!
                         let y = sample_from_dist(&p_dist, &mut rng);
                         if let Some(&ch) = tree.children[cur].iter().find(|&&c| tree.toks[c] == y) {
                             win_path.push(ch);
@@ -465,7 +541,6 @@ fn handle_generate(
                             cur = ch;
                             continue;
                         }
-                        // Optional `to=self`-only lenient fallback (NEVER on control/stop tokens, NEVER when target has special/stop token!)
                         let target_has_stop = p_dist.iter().any(|&(tid, _)| tid >= TOK_SPECIAL_MIN || stop_tokens.contains(&tid));
                         if think_alpha > 0.0 && spec_state.in_think && !target_has_stop {
                             let thresh = think_alpha * p_dist[0].1;
@@ -492,7 +567,6 @@ fn handle_generate(
                     }
                 }
 
-                // Append accepted draft tokens, stopping immediately on stop_token or max_gen
                 let mut stopped = false;
                 commit_path.clear();
                 commit_path.push(0);
@@ -513,7 +587,6 @@ fn handle_generate(
                     }
                 }
                 let commit_n = commit_path.len();
-                // Compact winning tree branch into contiguous KV + taps `[p0..p0+commit_n)` & inject into DFlash2
                 eng.compact_tree_commit(p0, &commit_path);
                 d.inject(&eng.tap_buf, p0, commit_n);
                 cached_tokens.push(id_last);
@@ -535,10 +608,12 @@ fn handle_generate(
                 }
                 id_last = next_id;
             }
-            // Finish any remaining capacity near `max_ctx` (< block_size slots left) with scalar decoding,
-            // keeping DFlash2 KV injection synchronized so prefix caching remains valid!
-            while gen.len() < max_gen && eng.pos < eng.max_ctx && finish_reason != "stop" {
+            while gen.len() < max_gen && eng.pos < eng.max_ctx && finish_reason != "stop" && finish_reason != "oom" {
                 let p0 = eng.pos;
+                if !eng.try_grow_kv(p0 + 1) {
+                    finish_reason = "oom";
+                    break;
+                }
                 eng.forward_batch(&[id_last], 1, true);
                 d.inject(&eng.tap_buf, p0, 1);
                 cached_tokens.push(id_last);
@@ -553,7 +628,11 @@ fn handle_generate(
                 id_last = nt;
             }
         } else {
-            while gen.len() < max_gen && eng.pos < eng.max_ctx {
+            while gen.len() < max_gen && eng.pos < eng.max_ctx && finish_reason != "stop" {
+                if !eng.try_grow_kv(eng.pos + 1) {
+                    finish_reason = "oom";
+                    break;
+                }
                 eng.forward_token(id_last, true);
                 cached_tokens.push(id_last);
                 let nt = sample_logits(eng.logits(), temp, top_k, top_p, min_p, &mut rng);
@@ -571,29 +650,77 @@ fn handle_generate(
 
     let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     let mean_acc = if rounds > 0 { total_acc as f64 / rounds as f64 } else { 0.0 };
-    let dec_tps = if decode_ms > 0.0 { gen.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
+    Ok(SingleGenOut {
+        tokens: gen,
+        cached_tokens: start_idx,
+        prefill_ms,
+        decode_ms,
+        rounds,
+        mean_acc,
+        think_lenient_hits,
+        finish_reason,
+    })
+}
+
+fn handle_generate(
+    body: &str,
+    eng: &mut MuseEngine,
+    df: &mut Option<DFlash2>,
+    tok: &Tokenizer,
+    cached_tokens: &mut Vec<u32>,
+    cache: &mut PromptCache,
+    think_alpha: f32,
+) -> String {
+    let prompt = json_get_u32_array(body, "tokens").unwrap_or_default();
+    if prompt.is_empty() {
+        return r#"{"error":"empty tokens"}"#.to_string();
+    }
+    for &tid in &prompt {
+        if (tid as usize) >= eng.n_vocab {
+            return format!(r#"{{"error":"token id {tid} >= vocab {}"}}"#, eng.n_vocab);
+        }
+    }
+    if prompt.len() > eng.max_ctx {
+        return format!(r#"{{"error":"prompt_len {} exceeds max_ctx {}"}}"#, prompt.len(), eng.max_ctx);
+    }
+    let max_tokens = json_get_f64(body, "max_tokens").map(|v| v as usize).unwrap_or(eng.max_ctx - prompt.len());
+    let temp = json_get_f64(body, "temperature").map(|v| v as f32).unwrap_or(0.0);
+    let top_p = json_get_f64(body, "top_p").map(|v| v as f32).unwrap_or(0.95);
+    let top_k = json_get_f64(body, "top_k").map(|v| v as usize).unwrap_or(64);
+    let min_p = json_get_f64(body, "min_p").map(|v| v as f32).unwrap_or(0.05);
+    let seed = json_get_u64_exact(body, "seed").unwrap_or(42);
+    let stop_tokens = json_get_u32_array(body, "stop_tokens").unwrap_or_else(|| vec![TOK_EOS, TOK_EOT]);
+
+    let r = match generate_single_core(
+        &prompt, max_tokens, temp, top_p, top_k, min_p, seed, &stop_tokens,
+        eng, df, tok, cached_tokens, cache, think_alpha,
+    ) {
+        Ok(r) => r,
+        Err(msg) => return format!(r#"{{"error":"{msg}"}}"#),
+    };
+    let dec_tps = if r.decode_ms > 0.0 { r.tokens.len() as f64 / (r.decode_ms / 1000.0) } else { 0.0 };
     eprintln!(
         "[muse-metal req] prompt={} (cached={}) prefill={:.1}ms | gen={} decode={:.1}ms ({:.1} tok/s) rounds={} mean_acc={:.2} lenient={} stop={}",
-        prompt.len(), start_idx, prefill_ms,
-        gen.len(), decode_ms, dec_tps, rounds, mean_acc, think_lenient_hits, finish_reason
+        prompt.len(), r.cached_tokens, r.prefill_ms,
+        r.tokens.len(), r.decode_ms, dec_tps, r.rounds, r.mean_acc, r.think_lenient_hits, r.finish_reason
     );
 
-    let mut out = String::with_capacity(gen.len() * 7 + 256);
+    let mut out = String::with_capacity(r.tokens.len() * 7 + 256);
     out.push_str(r#"{"tokens":["#);
-    for (i, id) in gen.iter().enumerate() {
+    for (i, id) in r.tokens.iter().enumerate() {
         if i > 0 { out.push(','); }
         out.push_str(&id.to_string());
     }
     out.push_str(&format!(
         r#"],"prompt_tokens":{},"cached_tokens":{},"completion_tokens":{},"prefill_ms":{:.2},"decode_ms":{:.2},"rounds":{},"mean_acc":{:.3},"finish_reason":"{}"}}"#,
         prompt.len(),
-        start_idx,
-        gen.len(),
-        prefill_ms,
-        decode_ms,
-        rounds,
-        mean_acc,
-        finish_reason,
+        r.cached_tokens,
+        r.tokens.len(),
+        r.prefill_ms,
+        r.decode_ms,
+        r.rounds,
+        r.mean_acc,
+        r.finish_reason,
     ));
     out
 }
@@ -774,9 +901,8 @@ fn handle_swarm_generate(
     df: &mut Option<DFlash2>,
     tok: &Tokenizer,
     cached_tokens: &mut Vec<u32>,
-    ckpt_tokens: &mut Vec<u32>,
-    eng_ckpt: &mut MusePromptCheckpoint,
-    df_ckpt: &mut DraftCheckpoint,
+    cache: &mut PromptCache,
+    think_alpha: f32,
 ) -> String {
     let prefix = json_get_u32_array(body, "prefix_tokens").unwrap_or_default();
     let suffixes = json_get_u32_2d_array(body, "worker_suffixes").unwrap_or_default();
@@ -793,199 +919,166 @@ fn handle_swarm_generate(
         }
     }
     for (wi, s) in suffixes.iter().enumerate() {
+        if prefix.len() + s.len() + 1 > eng.max_ctx {
+            return format!(r#"{{"error":"worker {wi} prefix+suffix exceeds max_ctx {}"}}"#, eng.max_ctx);
+        }
         for &tid in s {
             if (tid as usize) >= eng.n_vocab {
                 return format!(r#"{{"error":"worker {wi} token id {tid} >= vocab {}"}}"#, eng.n_vocab);
             }
         }
     }
-    let max_suffix = suffixes.iter().map(|s| s.len()).max().unwrap_or(0);
-    if prefix.len() + max_suffix + 1 > eng.max_ctx {
-        return format!(r#"{{"error":"prefix+suffix exceeds max_ctx {}"}}"#, eng.max_ctx);
-    }
 
-    let max_tokens = json_get_f64(body, "max_tokens")
-        .map(|v| v as usize)
-        .unwrap_or(eng.max_ctx - prefix.len() - max_suffix);
+    let req_max_tokens: Option<usize> = json_get_f64(body, "max_tokens").map(|v| v.max(0.0) as usize);
+    let worker_max_gen: Vec<usize> = suffixes
+        .iter()
+        .map(|s| {
+            let avail = eng.max_ctx.saturating_sub(prefix.len() + s.len());
+            req_max_tokens.map_or(avail, |m| m.min(avail))
+        })
+        .collect();
     let temp = json_get_f64(body, "temperature").map(|v| v as f32).unwrap_or(0.0);
     let top_p = json_get_f64(body, "top_p").map(|v| v as f32).unwrap_or(0.95);
     let top_k = json_get_f64(body, "top_k").map(|v| v as usize).unwrap_or(64);
     let min_p = json_get_f64(body, "min_p").map(|v| v as f32).unwrap_or(0.05);
-    let seed = json_get_f64(body, "seed").map(|v| v as u64).unwrap_or(42);
+    let seed = json_get_u64_exact(body, "seed").unwrap_or(42);
     let stop_tokens = json_get_u32_array(body, "stop_tokens").unwrap_or_else(|| vec![TOK_EOS, TOK_EOT]);
-    let think_budget: Option<usize> = json_get_f64(body, "think_budget").map(|v| v.max(0.0) as usize);
-    let think_close_tokens = json_get_u32_array(body, "think_close_tokens").unwrap_or_default();
-    for &tid in &think_close_tokens {
-        if (tid as usize) >= eng.n_vocab {
-            return format!(r#"{{"error":"think_close_tokens id {tid} >= vocab {}"}}"#, eng.n_vocab);
+
+    // Auto-route `n_workers == 1` to `DFlash-2 Tree N=16` (~8x faster than single-slot swarm decode!)
+    if n_workers == 1 && df.is_some() {
+        let mut full_prompt = Vec::with_capacity(prefix.len() + suffixes[0].len());
+        full_prompt.extend_from_slice(&prefix);
+        full_prompt.extend_from_slice(&suffixes[0]);
+        let r = match generate_single_core(
+            &full_prompt, worker_max_gen[0], temp, top_p, top_k, min_p, slot_seed(seed, 0), &stop_tokens,
+            eng, df, tok, cached_tokens, cache, think_alpha,
+        ) {
+            Ok(r) => r,
+            Err(msg) => return format!(r#"{{"error":"{msg}"}}"#),
+        };
+        let decode_gen_toks = r.tokens.len().saturating_sub(1);
+        let agg_tps = if r.decode_ms > 0.0 && decode_gen_toks > 0 {
+            decode_gen_toks as f64 / (r.decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[muse-metal swarm->dflash2] workers=1 prompt={} (cached={}, prefill={:.1}ms) rounds={} mean_acc={:.2} gen_tok={} ({:.1}ms, {:.1} tok/s)",
+            full_prompt.len(), r.cached_tokens, r.prefill_ms, r.rounds, r.mean_acc, r.tokens.len(), r.decode_ms, agg_tps
+        );
+        let mut out = String::with_capacity(r.tokens.len() * 7 + 256);
+        out.push_str(r#"{"workers":[{"tokens":["#);
+        for (i, &id) in r.tokens.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str(&id.to_string());
         }
+        out.push_str(&format!(
+            r#"],"finish_reason":"{}"}}],"prefix_tokens":{},"cached_tokens":{},"prefill_ms":{:.2},"suffix_prefill_ms":0.00,"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2}}}"#,
+            r.finish_reason, full_prompt.len(), r.cached_tokens, r.prefill_ms, r.decode_ms, r.rounds, r.tokens.len(), agg_tps
+        ));
+        return out;
     }
-    let max_gen = max_tokens.min(eng.max_ctx.saturating_sub(prefix.len() + max_suffix));
 
-    // Reuse exact prefix KV + Turn-Start Checkpoint cache (identical to /generate)
-    let mut lcp_cur = 0usize;
-    let max_lcp_cur = cached_tokens.len().min(prefix.len().saturating_sub(1));
-    while lcp_cur < max_lcp_cur && cached_tokens[lcp_cur] == prefix[lcp_cur] {
-        lcp_cur += 1;
-    }
-    let can_reuse_cur = lcp_cur > 0
-        && eng.can_rewind(lcp_cur)
-        && df.as_ref().map_or(true, |d| d.can_rewind(lcp_cur));
-
-    let mut lcp_ckpt = 0usize;
-    let max_lcp_ckpt = ckpt_tokens.len().min(prefix.len().saturating_sub(1));
-    while lcp_ckpt < max_lcp_ckpt && ckpt_tokens[lcp_ckpt] == prefix[lcp_ckpt] {
-        lcp_ckpt += 1;
-    }
-    let ckpt_prefix_intact = !ckpt_tokens.is_empty()
-        && eng_ckpt.pos == ckpt_tokens.len()
-        && eng_ckpt.pos <= eng.pos
-        && cached_tokens.len() >= ckpt_tokens.len()
-        && cached_tokens[..ckpt_tokens.len()] == ckpt_tokens[..];
-    let can_reuse_ckpt = ckpt_prefix_intact
-        && lcp_ckpt > 0
-        && eng_ckpt.can_rewind(lcp_ckpt)
-        && df.as_ref().map_or(true, |d| df_ckpt.can_rewind(lcp_ckpt, d.swa, d.swa_cap));
-
-    let t_pre = Instant::now();
-    let start_idx = if can_reuse_cur && (!can_reuse_ckpt || lcp_cur >= lcp_ckpt) {
-        eng.rewind(lcp_cur);
-        if let Some(d) = df.as_mut() { d.rewind(lcp_cur); }
-        cached_tokens.truncate(lcp_cur);
-        lcp_cur
-    } else if can_reuse_ckpt {
-        eng.restore_checkpoint(eng_ckpt);
-        if let Some(d) = df.as_mut() { d.restore_checkpoint(df_ckpt); }
-        eng.rewind(lcp_ckpt);
-        if let Some(d) = df.as_mut() { d.rewind(lcp_ckpt); }
-        cached_tokens.clear();
-        cached_tokens.extend_from_slice(&ckpt_tokens[..lcp_ckpt]);
-        lcp_ckpt
-    } else {
-        eng.reset();
-        if let Some(d) = df.as_mut() { d.reset(); }
-        cached_tokens.clear();
-        ckpt_tokens.clear();
-        eng_ckpt.clear();
-        df_ckpt.clear();
-        0
+    let need_prefix_logits = suffixes.iter().enumerate().any(|(w, s)| s.is_empty() && worker_max_gen[w] > 0);
+    let (start_idx, prefill_ms) = match sync_prefix_kv(&prefix, eng, df, cached_tokens, cache, need_prefix_logits) {
+        Ok(v) => v,
+        Err(msg) => return format!(r#"{{"error":"{msg}"}}"#),
     };
-
-    let bs = engine::MAX_BATCH;
-    let mut p_off = start_idx;
-    let inject_start = df.as_ref().map_or(usize::MAX, |d| prefix.len().saturating_sub(d.swa_cap));
-    let need_prefix_logits = suffixes.iter().any(|s| s.is_empty());
-    while p_off < prefix.len() {
-        let end = (p_off + bs).min(prefix.len());
-        let is_last = end == prefix.len();
-        let need_inject = df.is_some() && end > inject_start;
-        let p0 = eng.pos;
-        let lmode = if is_last && need_prefix_logits { 1 } else { 0 };
-        eng.forward_batch(&prefix[p_off..end], lmode, need_inject);
-        if let Some(d) = df.as_mut() {
-            if need_inject {
-                d.inject(&eng.tap_buf, p0, end - p_off);
-            } else {
-                d.skip_prefill(end - p_off);
-            }
-        }
-        p_off = end;
-    }
-    cached_tokens.extend_from_slice(&prefix[start_idx..]);
-    eng.save_checkpoint(eng_ckpt);
-    if let Some(d) = df.as_ref() { d.save_checkpoint(df_ckpt); }
-    ckpt_tokens.clear();
-    ckpt_tokens.extend_from_slice(&prefix);
-    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-
     let prefix_logits_copy: Vec<f32> = if need_prefix_logits { eng.logits().to_vec() } else { Vec::new() };
-    let base_think = MuseThinkState::from_prompt(&prefix, tok);
 
     let mut rngs: Vec<Rng> = (0..n_workers)
-        .map(|w| Rng::new(seed.wrapping_add((w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))))
+        .map(|w| Rng::new(slot_seed(seed, w)))
         .collect();
     let mut gens: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
     let mut finish_reasons: Vec<&'static str> = vec!["length"; n_workers];
     let mut pending_next: Vec<u32> = vec![0; n_workers];
-    let mut think_states: Vec<MuseThinkState> = vec![base_think; n_workers];
-    let mut think_toks: Vec<usize> = vec![0; n_workers];
-    let mut think_closed: Vec<bool> = vec![false; n_workers];
-    let mut force_q: Vec<std::collections::VecDeque<u32>> = vec![std::collections::VecDeque::new(); n_workers];
     let mut active_slots: Vec<u32> = Vec::with_capacity(n_workers);
 
-    let maybe_close_think = |w: usize,
-                             think_states: &[MuseThinkState],
-                             think_toks: &[usize],
-                             think_closed: &mut [bool],
-                             force_q: &mut [std::collections::VecDeque<u32>]| {
-        if let Some(b) = think_budget {
-            if !think_closed[w] && think_states[w].in_think && think_toks[w] >= b && !think_close_tokens.is_empty() {
-                think_closed[w] = true;
-                for &ct in &think_close_tokens {
-                    force_q[w].push_back(ct);
-                }
-            }
-        }
+    let max_tail = (0..n_workers)
+        .map(|w| suffixes[w].len() + worker_max_gen[w] + 1)
+        .max()
+        .unwrap_or(1)
+        .min(eng.max_ctx.saturating_sub(prefix.len()))
+        .max(1);
+    let mut swarm = match eng.try_init_swarm(n_workers, max_tail) {
+        Some(s) => s,
+        None => return r#"{"error":"swarm kv allocation failed during init_swarm"}"#.to_string(),
     };
+    let mut steps = 0usize;
+    let mut total_gen_toks = 0usize;
+    let mut decode_gen_toks = 0usize;
 
-    let t_dec = Instant::now();
-    if max_gen > 0 {
-        for w in 0..n_workers {
-            if suffixes[w].is_empty() {
-                // Handle think_budget == Some(0) if prefix already opened to=self
-                maybe_close_think(w, &think_states, &think_toks, &mut think_closed, &mut force_q);
-                let first = if let Some(ft) = force_q[w].pop_front() {
-                    ft
-                } else {
-                    sample_logits(&prefix_logits_copy, temp, top_k, top_p, min_p, &mut rngs[w])
-                };
-                gens[w].push(first);
-                let was_in_think = think_states[w].in_think;
-                think_states[w].feed(first, tok);
-                if was_in_think && think_states[w].in_think {
-                    think_toks[w] += 1;
+    // Chunked M <= 64 Metal 4 TensorOps prefill for all non-empty per-worker suffixes
+    let t_suf = Instant::now();
+    let has_nonempty_suffix = (0..n_workers).any(|w| worker_max_gen[w] > 0 && !suffixes[w].is_empty());
+    if has_nonempty_suffix && (!cache.eng_ckpt.is_valid() || cache.eng_ckpt.pos != prefix.len()) {
+        return r#"{"error":"prefix checkpoint buffer unavailable for suffix prefill"}"#.to_string();
+    }
+    let mut any_suffix = false;
+    let mut first_logits: Vec<Option<Vec<f32>>> = vec![None; n_workers];
+    for w in 0..n_workers {
+        if worker_max_gen[w] == 0 || suffixes[w].is_empty() {
+            continue;
+        }
+        any_suffix = true;
+        match eng.prefill_swarm_suffix(&mut swarm, w, &suffixes[w], &cache.eng_ckpt) {
+            Some(l) => first_logits[w] = Some(l),
+            None => {
+                if eng.pos != prefix.len() {
+                    if eng.can_rewind(prefix.len()) {
+                        eng.rewind(prefix.len());
+                    } else {
+                        eng.restore_checkpoint(&cache.eng_ckpt);
+                    }
                 }
-                maybe_close_think(w, &think_states, &think_toks, &mut think_closed, &mut force_q);
-                if stop_tokens.contains(&first) {
-                    finish_reasons[w] = "stop";
-                } else if gens[w].len() < max_gen {
-                    pending_next[w] = first;
-                    active_slots.push(w as u32);
-                }
-            } else {
-                active_slots.push(w as u32);
+                return format!(r#"{{"error":"swarm kv allocation failed during suffix prefill for worker {w}"}}"#);
             }
         }
     }
+    if any_suffix && eng.pos != prefix.len() {
+        if eng.can_rewind(prefix.len()) {
+            eng.rewind(prefix.len());
+        } else {
+            eng.restore_checkpoint(&cache.eng_ckpt);
+        }
+    }
+    let suffix_prefill_ms = t_suf.elapsed().as_secs_f64() * 1000.0;
 
-    let max_tail = (max_suffix + max_gen + 2).min(eng.max_ctx.saturating_sub(prefix.len())).max(1);
-    let mut steps = 0usize;
-    let mut total_gen_toks: usize = gens.iter().map(|g| g.len()).sum();
+    let t_dec = Instant::now();
+    for w in 0..n_workers {
+        if worker_max_gen[w] == 0 {
+            continue;
+        }
+        let logits_ref: &[f32] = match first_logits[w].as_deref() {
+            Some(v) => v,
+            None => &prefix_logits_copy,
+        };
+        let first = sample_logits(logits_ref, temp, top_k, top_p, min_p, &mut rngs[w]);
+        gens[w].push(first);
+        total_gen_toks += 1;
+        if stop_tokens.contains(&first) {
+            finish_reasons[w] = "stop";
+        } else if gens[w].len() < worker_max_gen[w] && swarm.worker_steps[w] < swarm.max_tail {
+            pending_next[w] = first;
+            active_slots.push(w as u32);
+        }
+    }
 
     if !active_slots.is_empty() {
-        let mut swarm = eng.init_swarm(n_workers, max_tail);
         let mut step_toks: Vec<u32> = Vec::with_capacity(n_workers);
         let mut next_active: Vec<u32> = Vec::with_capacity(n_workers);
 
-        while !active_slots.is_empty() && swarm.step < swarm.max_tail {
-            if swarm.step >= swarm.global_cap && !eng.try_grow_swarm(&mut swarm) {
-                break;
+        while !active_slots.is_empty() {
+            let max_st = active_slots.iter().map(|&s| swarm.worker_steps[s as usize]).max().unwrap_or(0);
+            if max_st >= swarm.global_cap && !eng.try_grow_swarm(&mut swarm, max_st) {
+                return format!(
+                    r#"{{"error":"swarm kv growth allocation failed at tail step {max_st} (global_cap={})"}}"#,
+                    swarm.global_cap
+                );
             }
-            let t = swarm.step;
             step_toks.clear();
             for &s in &active_slots {
-                let w = s as usize;
-                let tok_in = if t < suffixes[w].len() {
-                    let st = suffixes[w][t];
-                    think_states[w].feed(st, tok);
-                    if t + 1 == suffixes[w].len() {
-                        maybe_close_think(w, &think_states, &think_toks, &mut think_closed, &mut force_q);
-                    }
-                    st
-                } else {
-                    pending_next[w]
-                };
-                step_toks.push(tok_in);
+                step_toks.push(pending_next[s as usize]);
             }
 
             eng.forward_swarm_step_slots(&mut swarm, &active_slots, &step_toks, None);
@@ -994,26 +1087,13 @@ fn handle_swarm_generate(
             next_active.clear();
             for (idx, &s) in active_slots.iter().enumerate() {
                 let w = s as usize;
-                if t + 1 < suffixes[w].len() {
-                    next_active.push(s);
-                    continue;
-                }
-                let nt = if let Some(ft) = force_q[w].pop_front() {
-                    ft
-                } else {
-                    sample_logits(swarm.logits_slot(idx), temp, top_k, top_p, min_p, &mut rngs[w])
-                };
+                let nt = sample_logits(swarm.logits_slot(idx), temp, top_k, top_p, min_p, &mut rngs[w]);
                 gens[w].push(nt);
                 total_gen_toks += 1;
-                let was_in_think = think_states[w].in_think;
-                think_states[w].feed(nt, tok);
-                if was_in_think && think_states[w].in_think {
-                    think_toks[w] += 1;
-                }
-                maybe_close_think(w, &think_states, &think_toks, &mut think_closed, &mut force_q);
+                decode_gen_toks += 1;
                 if stop_tokens.contains(&nt) {
                     finish_reasons[w] = "stop";
-                } else if gens[w].len() >= max_gen {
+                } else if gens[w].len() >= worker_max_gen[w] || swarm.worker_steps[w] >= swarm.max_tail {
                     finish_reasons[w] = "length";
                 } else {
                     pending_next[w] = nt;
@@ -1025,10 +1105,15 @@ fn handle_swarm_generate(
     }
 
     let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-    let agg_tps = if decode_ms > 0.0 { total_gen_toks as f64 / (decode_ms / 1000.0) } else { 0.0 };
+    let total_prefill_ms = prefill_ms + suffix_prefill_ms;
+    let agg_tps = if steps > 0 && decode_ms > 0.0 {
+        decode_gen_toks as f64 / (decode_ms / 1000.0)
+    } else {
+        0.0
+    };
     eprintln!(
-        "[muse-metal swarm] workers={} prefix={} (cached={}, prefill={:.1}ms) steps={} gen_tok={} ({:.1}ms, {:.1} agg tok/s)",
-        n_workers, prefix.len(), start_idx, prefill_ms, steps, total_gen_toks, decode_ms, agg_tps
+        "[muse-metal swarm] workers={} prefix={} (cached={}, prefill={:.1}ms, suf_pre={:.1}ms) steps={} gen_tok={} ({:.1}ms, {:.1} agg tok/s)",
+        n_workers, prefix.len(), start_idx, prefill_ms, suffix_prefill_ms, steps, total_gen_toks, decode_ms, agg_tps
     );
 
     let mut out = String::with_capacity(total_gen_toks * 7 + n_workers * 64 + 128);
@@ -1043,8 +1128,429 @@ fn handle_swarm_generate(
         out.push_str(&format!(r#"],"finish_reason":"{}"}}"#, finish_reasons[w]));
     }
     out.push_str(&format!(
-        r#"],"prefix_tokens":{},"cached_tokens":{},"prefill_ms":{:.2},"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2}}}"#,
-        prefix.len(), start_idx, prefill_ms, decode_ms, steps, total_gen_toks, agg_tps
+        r#"],"prefix_tokens":{},"cached_tokens":{},"prefill_ms":{:.2},"suffix_prefill_ms":{:.2},"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2}}}"#,
+        prefix.len(), start_idx, total_prefill_ms, suffix_prefill_ms, decode_ms, steps, total_gen_toks, agg_tps
+    ));
+    out
+}
+
+fn json_get_u64_exact(s: &str, key: &str) -> Option<u64> {
+    let rest = find_json_key(s, key)?;
+    let b = rest.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_digit() {
+        return None;
+    }
+    let mut end = 0usize;
+    while end < b.len() && b[end].is_ascii_digit() {
+        end += 1;
+    }
+    // Reject trailing '.', 'e'/'E', signs, or junk; require valid JSON delimiter or EOF.
+    if end < b.len() && !matches!(b[end], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+        return None;
+    }
+    // Reject leading zeros (e.g. "01") per RFC 8259.
+    if end > 1 && b[0] == b'0' {
+        return None;
+    }
+    rest[..end].parse::<u64>().ok()
+}
+
+fn slot_seed(base_seed: u64, slot: usize) -> u64 {
+    let mut z = base_seed
+        .wrapping_add(((slot as u64).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn handle_session_open(
+    body: &str,
+    eng: &mut MuseEngine,
+    df: &mut Option<DFlash2>,
+    cached_tokens: &mut Vec<u32>,
+    cache: &mut PromptCache,
+    active_session: &mut Option<ActiveSession>,
+    next_session_id: &mut u64,
+) -> String {
+    let prefix = json_get_u32_array(body, "prefix_tokens").unwrap_or_default();
+    if prefix.is_empty() || prefix.len() >= eng.max_ctx {
+        return format!(r#"{{"error":"prefix_tokens empty or >= max_ctx ({})"}}"#, eng.max_ctx);
+    }
+    if let Some(&bad) = prefix.iter().find(|&&t| (t as usize) >= eng.n_vocab) {
+        return format!(r#"{{"error":"prefix token id {bad} out of vocab"}}"#);
+    }
+    let max_workers = match find_json_key(body, "max_workers") {
+        Some(_) => match json_get_u64_exact(body, "max_workers") {
+            Some(v) => v as usize,
+            None => return r#"{"error":"invalid max_workers (must be non-negative integer)"}"#.to_string(),
+        },
+        None => 16,
+    };
+    if max_workers < 1 || max_workers > crate::engine::MAX_BATCH {
+        return format!(r#"{{"error":"max_workers {max_workers} out of 1..={}"}}"#, crate::engine::MAX_BATCH);
+    }
+    // Keep any existing ActiveSession intact until the new session's prefix, checkpoint, and swarm
+    // all allocate cleanly (callers reclaiming a large prior session should invoke /session/close first).
+    let (start_idx, prefill_ms) = match sync_prefix_kv(&prefix, eng, df, cached_tokens, cache, true) {
+        Ok(v) => v,
+        Err(msg) => return format!(r#"{{"error":"{msg}"}}"#),
+    };
+    let _ = eng.try_shrink_kv_to(prefix.len());
+    let prefix_logits = eng.logits().to_vec();
+    let mut base_ckpt = MusePromptCheckpoint::default();
+    if !eng.try_save_checkpoint(&mut base_ckpt) {
+        return r#"{"error":"session checkpoint buffer allocation failed"}"#.to_string();
+    }
+
+    let max_tail = eng.max_ctx.saturating_sub(prefix.len());
+    let Some(swarm) = eng.try_init_swarm(max_workers, max_tail) else {
+        return r#"{"error":"session kv allocation failed"}"#.to_string();
+    };
+    let sid = *next_session_id;
+    *next_session_id += 1;
+    let slots = (0..max_workers)
+        .map(|w| SessionSlotState {
+            committed_tokens: Vec::new(),
+            rng: Rng::new(slot_seed(42, w)),
+            initialized: false,
+        })
+        .collect();
+
+    eprintln!(
+        "[muse-metal session/open] id={} max_workers={} prefix={} (cached={}, prefill={:.1}ms, eng_kv={:.2}GiB, gpu_alloc={:.2}/{:.2}GiB)",
+        sid, max_workers, prefix.len(), start_idx, prefill_ms,
+        eng.kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        eng.gpu.current_allocated_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        eng.gpu.recommended_working_set_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+    *active_session = Some(ActiveSession {
+        session_id: sid,
+        prefix: prefix.clone(),
+        prefix_logits,
+        base_ckpt,
+        swarm,
+        slots,
+    });
+    format!(
+        r#"{{"session_id":{},"prefix_tokens":{},"cached_tokens":{},"prefill_ms":{:.2},"max_workers":{},"max_ctx":{}}}"#,
+        sid, prefix.len(), start_idx, prefill_ms, max_workers, eng.max_ctx
+    )
+}
+
+fn handle_session_drop_slot(body: &str, active_session: &mut Option<ActiveSession>) -> String {
+    let Some(sess) = active_session.as_mut() else {
+        return r#"{"error":"no active session"}"#.to_string();
+    };
+    let Some(req_sid) = json_get_u64_exact(body, "session_id") else {
+        return r#"{"error":"missing or invalid session_id"}"#.to_string();
+    };
+    if req_sid != sess.session_id {
+        return format!(r#"{{"error":"session_id mismatch (got {}, active {})"}}"#, req_sid, sess.session_id);
+    }
+    let Some(slot_u64) = json_get_u64_exact(body, "slot") else {
+        return r#"{"error":"missing or invalid slot"}"#.to_string();
+    };
+    let slot = slot_u64 as usize;
+    if slot >= sess.slots.len() {
+        return format!(r#"{{"error":"slot {slot} >= max_workers {}"}}"#, sess.slots.len());
+    }
+    sess.swarm.worker_steps[slot] = 0;
+    sess.slots[slot].committed_tokens.clear();
+    sess.slots[slot].initialized = false;
+    format!(r#"{{"session_id":{},"dropped_slot":{}}}"#, sess.session_id, slot)
+}
+
+fn handle_session_close(body: &str, active_session: &mut Option<ActiveSession>) -> String {
+    let Some(req_sid) = json_get_u64_exact(body, "session_id") else {
+        return r#"{"error":"missing or invalid session_id"}"#.to_string();
+    };
+    let Some(sess) = active_session.as_ref() else {
+        return format!(r#"{{"closed":false,"session_id":{req_sid}}}"#);
+    };
+    if req_sid != sess.session_id {
+        return format!(r#"{{"error":"session_id mismatch (got {}, active {})"}}"#, req_sid, sess.session_id);
+    }
+    *active_session = None;
+    format!(r#"{{"closed":true,"session_id":{req_sid}}}"#)
+}
+
+/// Resumable multi-slot step (`POST /session/step`):
+/// Accepts canonical per-slot `tails` (tokens AFTER `session.prefix`), preflights KV capacity atomically
+/// before mutating any slot, appends only the delta via `append_swarm_tokens` (or cleanly resets a slot
+/// if chat-template history diverged), and runs ONE synchronized All-52-Layer Split-K decode turn across
+/// all ready slots, retaining private KV across turns!
+fn handle_session_step(
+    body: &str,
+    eng: &mut MuseEngine,
+    df: &mut Option<DFlash2>,
+    cached_tokens: &mut Vec<u32>,
+    cache: &mut PromptCache,
+    active_session: &mut Option<ActiveSession>,
+) -> String {
+    let Some(sess) = active_session.as_mut() else {
+        return r#"{"error":"no active session"}"#.to_string();
+    };
+    let Some(req_sid) = json_get_u64_exact(body, "session_id") else {
+        return r#"{"error":"missing or invalid session_id"}"#.to_string();
+    };
+    if req_sid != sess.session_id {
+        return format!(r#"{{"error":"session_id mismatch (got {}, active {})"}}"#, req_sid, sess.session_id);
+    }
+    let req_slots = json_get_u32_array(body, "slots").unwrap_or_default();
+    let tails = json_get_u32_2d_array(body, "tails").unwrap_or_default();
+    if req_slots.is_empty() || req_slots.len() != tails.len() {
+        return r#"{"error":"slots and tails must be non-empty arrays of equal length"}"#.to_string();
+    }
+    let mut seen_mask = 0u64;
+    let mut max_needed_tail = 0usize;
+    for (i, &s) in req_slots.iter().enumerate() {
+        if (s as usize) >= sess.slots.len() {
+            return format!(r#"{{"error":"slot {s} >= max_workers {}"}}"#, sess.slots.len());
+        }
+        if (seen_mask & (1u64 << s)) != 0 {
+            return format!(r#"{{"error":"duplicate slot {s}"}}"#);
+        }
+        seen_mask |= 1u64 << s;
+        if let Some(&bad) = tails[i].iter().find(|&&t| (t as usize) >= eng.n_vocab) {
+            return format!(r#"{{"error":"slot {s} tail token id {bad} out of vocab"}}"#);
+        }
+        if sess.prefix.len() + tails[i].len() >= eng.max_ctx {
+            return format!(r#"{{"error":"slot {s} tail exceeds native max_ctx {}"}}"#, eng.max_ctx);
+        }
+        max_needed_tail = max_needed_tail.max(tails[i].len());
+    }
+
+    // Atomic preflight: ensure prefix checkpoint & KV growth succeed BEFORE mutating any slot state!
+    let mut prefix_resync_ms = 0.0f64;
+    if *cached_tokens != sess.prefix || eng.pos != sess.prefix.len() {
+        let (_, ms) = match sync_prefix_kv(&sess.prefix, eng, df, cached_tokens, cache, true) {
+            Ok(v) => v,
+            Err(msg) => return format!(r#"{{"error":"{msg}"}}"#),
+        };
+        prefix_resync_ms = ms;
+        sess.prefix_logits = eng.logits().to_vec();
+        if !eng.try_save_checkpoint(&mut sess.base_ckpt) {
+            return r#"{"error":"session checkpoint buffer allocation failed during prefix resync"}"#.to_string();
+        }
+    }
+    if !eng.try_grow_kv(sess.prefix.len() + max_needed_tail) {
+        return format!(
+            r#"{{"error":"session engine kv preflight growth failed for {} total tokens (cap={})"}}"#,
+            sess.prefix.len() + max_needed_tail, eng.global_kv_cap
+        );
+    }
+    if max_needed_tail > sess.swarm.global_cap && !eng.try_grow_swarm(&mut sess.swarm, max_needed_tail - 1) {
+        // Reclaim any oversized engine KV from a prior request down to exact staging need and retry once!
+        let _ = eng.try_shrink_kv_to(sess.prefix.len() + max_needed_tail);
+        if !eng.try_grow_swarm(&mut sess.swarm, max_needed_tail - 1) {
+            return format!(
+                r#"{{"error":"session kv preflight growth failed for {} tail tokens (global_cap={})"}}"#,
+                max_needed_tail, sess.swarm.global_cap
+            );
+        }
+    }
+
+    let req_max_tokens = json_get_u64_exact(body, "max_tokens").map(|v| v as usize);
+    let temp = json_get_f64(body, "temperature").map(|v| v as f32).unwrap_or(0.6);
+    let top_p = json_get_f64(body, "top_p").map(|v| v as f32).unwrap_or(0.95);
+    let top_k = json_get_u64_exact(body, "top_k").map(|v| v as usize).unwrap_or(64);
+    let min_p = json_get_f64(body, "min_p").map(|v| v as f32).unwrap_or(0.0);
+    let base_seed = json_get_u64_exact(body, "seed").unwrap_or(42);
+    let seeds = json_get_u32_array(body, "seeds");
+    let stop_tokens = json_get_u32_array(body, "stop_tokens").unwrap_or_else(|| vec![TOK_EOS, TOK_EOT]);
+
+    let n_req = req_slots.len();
+    let mut first_logits: Vec<Option<Vec<f32>>> = vec![None; n_req];
+    let mut worker_max_gen: Vec<usize> = vec![0; n_req];
+    let mut inc_prefill_toks = 0usize;
+    let mut replay_prefill_toks = 0usize;
+    let mut slot_resets = 0usize;
+    let mut slot_cache_hits = 0usize;
+
+    let t_pre = Instant::now();
+    for (i, &s_u32) in req_slots.iter().enumerate() {
+        let s = s_u32 as usize;
+        if !sess.slots[s].initialized {
+            let sd = seeds
+                .as_ref()
+                .and_then(|v| v.get(i).copied())
+                .map(|v| slot_seed(v as u64, 0))
+                .unwrap_or_else(|| slot_seed(base_seed, s));
+            sess.slots[s].rng = Rng::new(sd);
+            sess.slots[s].initialized = true;
+        }
+        let avail = eng.max_ctx.saturating_sub(sess.prefix.len() + tails[i].len());
+        worker_max_gen[i] = req_max_tokens.map_or(avail, |m| m.min(avail));
+
+        let committed = &sess.slots[s].committed_tokens;
+        let lcp = common_prefix_len(committed, &tails[i], committed.len());
+        if lcp == committed.len() {
+            let delta = &tails[i][lcp..];
+            if !delta.is_empty() {
+                if lcp > 0 {
+                    slot_cache_hits += 1;
+                }
+                let Some(l) = eng.append_swarm_tokens(&mut sess.swarm, s, delta, &sess.base_ckpt) else {
+                    return format!(r#"{{"error":"swarm kv append failed ({} tokens) for slot {s}"}}"#, delta.len());
+                };
+                sess.slots[s].committed_tokens.extend_from_slice(delta);
+                inc_prefill_toks += delta.len();
+                first_logits[i] = Some(l);
+            } else if committed.is_empty() {
+                first_logits[i] = None; // use sess.prefix_logits
+            } else {
+                // Exact unchanged tail: re-evaluate ONLY the final token by rolling back 1 token if global-only
+                // is unsafe on SWA; cleanly reset this slot without double-counting as cache hit.
+                let prev_step = sess.swarm.worker_steps[s];
+                sess.swarm.worker_steps[s] = 0;
+                let Some(l) = eng.append_swarm_tokens(&mut sess.swarm, s, &tails[i], &sess.base_ckpt) else {
+                    sess.swarm.worker_steps[s] = prev_step;
+                    return format!(r#"{{"error":"swarm kv re-eval failed for slot {s}"}}"#);
+                };
+                sess.slots[s].committed_tokens.clear();
+                sess.slots[s].committed_tokens.extend_from_slice(&tails[i]);
+                replay_prefill_toks += tails[i].len();
+                slot_resets += 1;
+                first_logits[i] = Some(l);
+            }
+        } else {
+            // Canonical template rewrite diverged from committed history: cleanly reset ONLY this slot.
+            let prev_step = sess.swarm.worker_steps[s];
+            sess.swarm.worker_steps[s] = 0;
+            if !tails[i].is_empty() {
+                let Some(l) = eng.append_swarm_tokens(&mut sess.swarm, s, &tails[i], &sess.base_ckpt) else {
+                    sess.swarm.worker_steps[s] = prev_step;
+                    return format!(r#"{{"error":"swarm kv reset failed ({} tokens) for slot {s}"}}"#, tails[i].len());
+                };
+                sess.slots[s].committed_tokens.clear();
+                sess.slots[s].committed_tokens.extend_from_slice(&tails[i]);
+                replay_prefill_toks += tails[i].len();
+                first_logits[i] = Some(l);
+            } else {
+                sess.slots[s].committed_tokens.clear();
+            }
+            slot_resets += 1;
+        }
+    }
+    let append_prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+    let mut gens: Vec<Vec<u32>> = vec![Vec::new(); n_req];
+    let mut finish_reasons: Vec<&'static str> = vec!["length"; n_req];
+    let mut pending_next: Vec<u32> = vec![0; n_req];
+    let mut active_indices: Vec<usize> = Vec::with_capacity(n_req);
+    let mut total_gen_toks = 0usize;
+    let mut decode_gen_toks = 0usize;
+    let mut steps = 0usize;
+
+    let t_dec = Instant::now();
+    for i in 0..n_req {
+        if worker_max_gen[i] == 0 {
+            continue;
+        }
+        let s = req_slots[i] as usize;
+        let logits_ref: &[f32] = match first_logits[i].as_deref() {
+            Some(v) => v,
+            None => &sess.prefix_logits,
+        };
+        let first = sample_logits(logits_ref, temp, top_k, top_p, min_p, &mut sess.slots[s].rng);
+        gens[i].push(first);
+        total_gen_toks += 1;
+        if stop_tokens.contains(&first) {
+            finish_reasons[i] = "stop";
+        } else if gens[i].len() < worker_max_gen[i] && sess.swarm.worker_steps[s] < sess.swarm.max_tail {
+            pending_next[i] = first;
+            active_indices.push(i);
+        }
+    }
+
+    if !active_indices.is_empty() {
+        let mut active_slots: Vec<u32> = Vec::with_capacity(n_req);
+        let mut step_toks: Vec<u32> = Vec::with_capacity(n_req);
+        let mut next_active: Vec<usize> = Vec::with_capacity(n_req);
+
+        while !active_indices.is_empty() {
+            let max_st = active_indices
+                .iter()
+                .map(|&i| sess.swarm.worker_steps[req_slots[i] as usize])
+                .max()
+                .unwrap_or(0);
+            if max_st >= sess.swarm.global_cap && !eng.try_grow_swarm(&mut sess.swarm, max_st) {
+                // Reclaim temporary staging headroom in self.kv_buf and retry once before returning oom!
+                let _ = eng.try_shrink_kv_to(sess.prefix.len());
+                if !eng.try_grow_swarm(&mut sess.swarm, max_st) {
+                    // Preserve all already-committed KV and generated tokens cleanly instead of discarding state!
+                    for &i in &active_indices {
+                        finish_reasons[i] = "oom";
+                    }
+                    break;
+                }
+            }
+            active_slots.clear();
+            step_toks.clear();
+            for &i in &active_indices {
+                let s = req_slots[i] as usize;
+                let tok_in = pending_next[i];
+                active_slots.push(req_slots[i]);
+                step_toks.push(tok_in);
+                // Record committed input token in lockstep with `forward_swarm_step_slots`!
+                sess.slots[s].committed_tokens.push(tok_in);
+            }
+
+            eng.forward_swarm_step_slots(&mut sess.swarm, &active_slots, &step_toks, None);
+            steps += 1;
+
+            next_active.clear();
+            for (batch_idx, &i) in active_indices.iter().enumerate() {
+                let s = req_slots[i] as usize;
+                let nt = sample_logits(sess.swarm.logits_slot(batch_idx), temp, top_k, top_p, min_p, &mut sess.slots[s].rng);
+                gens[i].push(nt);
+                total_gen_toks += 1;
+                decode_gen_toks += 1;
+                if stop_tokens.contains(&nt) {
+                    finish_reasons[i] = "stop";
+                } else if gens[i].len() >= worker_max_gen[i] || sess.swarm.worker_steps[s] >= sess.swarm.max_tail {
+                    finish_reasons[i] = "length";
+                } else {
+                    pending_next[i] = nt;
+                    next_active.push(i);
+                }
+            }
+            std::mem::swap(&mut active_indices, &mut next_active);
+        }
+    }
+
+    let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    let agg_tps = if steps > 0 && decode_ms > 0.0 {
+        decode_gen_toks as f64 / (decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    eprintln!(
+        "[muse-metal session/step] id={} ready={} inc_pre={} replay={} resets={} hits={} pre_ms={:.1} steps={} gen={} ({:.1}ms, {:.1} agg tok/s) kv={:.2}GiB eng_kv={:.2}GiB gpu={:.2}/{:.2}GiB",
+        sess.session_id, n_req, inc_prefill_toks, replay_prefill_toks, slot_resets, slot_cache_hits,
+        append_prefill_ms + prefix_resync_ms, steps, total_gen_toks, decode_ms, agg_tps,
+        sess.swarm.kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        eng.kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        eng.gpu.current_allocated_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        eng.gpu.recommended_working_set_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+
+    let mut out = String::with_capacity(total_gen_toks * 7 + n_req * 96 + 256);
+    out.push_str(r#"{"workers":["#);
+    for i in 0..n_req {
+        if i > 0 { out.push(','); }
+        let s = req_slots[i] as usize;
+        out.push_str(&format!(r#"{{"slot":{},"committed_tail_len":{},"tokens":["#, s, sess.slots[s].committed_tokens.len()));
+        for (j, &id) in gens[i].iter().enumerate() {
+            if j > 0 { out.push(','); }
+            out.push_str(&id.to_string());
+        }
+        out.push_str(&format!(r#"],"finish_reason":"{}"}}"#, finish_reasons[i]));
+    }
+    out.push_str(&format!(
+        r#"],"session_id":{},"prefix_resync_ms":{:.2},"append_prefill_ms":{:.2},"decode_ms":{:.2},"steps":{},"total_generated_tokens":{},"agg_tps":{:.2},"incremental_prefill_tokens":{},"replayed_prefill_tokens":{},"slot_resets":{},"slot_cache_hits":{},"kv_bytes":{}}}"#,
+        sess.session_id, prefix_resync_ms, append_prefill_ms, decode_ms, steps, total_gen_toks, agg_tps,
+        inc_prefill_toks, replay_prefill_toks, slot_resets, slot_cache_hits, sess.swarm.kv_bytes
     ));
     out
 }

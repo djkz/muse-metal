@@ -670,6 +670,7 @@ struct SdpaGqaArgs {
     uint tree_mode;
     uint tree_depth[16];
     uint tree_mask[16];
+    uint worker_steps[64];
 };
 
 kernel void k_sdpa_gqa_splitk(
@@ -696,12 +697,12 @@ kernel void k_sdpa_gqa_splitk(
     device half * q_ptr = ((device half *) (A + a.q_off)) + (ulong)((kvh * a.m_stride + m_base) * 16u) * (ulong)HD;
 
     const bool is_swarm = (a.tree_mode == 2u);
-    const uint cur_pos = a.pos0 + a.tree_depth[0];
     const uint max_tok = min(m_base + 1u, a.m_tokens - 1u);
     const uint total_k = is_swarm ? a.pos0 : (a.pos0 + max_tok + 1u);
-    const uint min_start_pos = is_swarm ? cur_pos : ((a.tree_mode != 0u) ? a.pos0 : (a.pos0 + m_base));
+    const uint min_pair_step = is_swarm ? min(a.worker_steps[m_base], a.worker_steps[max_tok]) : 0u;
+    const uint min_start_pos = is_swarm ? (a.pos0 + min_pair_step) : ((a.tree_mode != 0u) ? a.pos0 : (a.pos0 + m_base));
     const uint min_start = (a.is_swa != 0u && min_start_pos >= SWA) ? (min_start_pos - SWA + 1u) : 0u;
-    const uint span_k = total_k - min_start;
+    const uint span_k = (total_k > min_start) ? (total_k - min_start) : 0u;
     const uint n_blocks = (span_k + uint(FA_C) - 1u) / uint(FA_C);
     const uint b0 = (sp_id * n_blocks) / a.n_splits;
     const uint b1 = ((sp_id + 1u) * n_blocks) / a.n_splits;
@@ -754,7 +755,7 @@ kernel void k_sdpa_gqa_splitk(
             const uint pt = j >> 4;
             const uint tok = m_base + pt;
             const uint q_slot_pos = a.pos0 + tok;
-            const uint q_eff_pos = is_swarm ? cur_pos : ((a.tree_mode == 1u && tok < 16u) ? (a.pos0 + a.tree_depth[tok]) : q_slot_pos);
+            const uint q_eff_pos = is_swarm ? (a.pos0 + ((tok < a.m_tokens) ? a.worker_steps[tok] : 0u)) : ((a.tree_mode == 1u && tok < 16u) ? (a.pos0 + a.tree_depth[tok]) : q_slot_pos);
             const uint q_start = (a.is_swa != 0u && q_eff_pos >= SWA) ? (q_eff_pos - SWA + 1u) : 0u;
             const uint valid_end = is_swarm ? min(p1, a.pos0) : min(p1, q_slot_pos + 1u);
 
@@ -1080,13 +1081,14 @@ kernel void k_compact_tree_kv(
     }
 }
 
-// ---- 9. Elastic Shared-Prefix Swarm Kernels (Hydragen TensorOps + slot_ids[64] compaction!) ----
+// ---- 9. Elastic Shared-Prefix Swarm Kernels (Hydragen TensorOps + slot_ids[64] + worker_steps[64]!) ----
 struct SwarmQkArgs {
     uint q_off, k_off, v_off, qn_off, kn_off, qh_off;
     uint swarm_off_lo, swarm_off_hi;
-    uint prefix_len, step, layer_tail, m_stride, is_swa;
+    uint prefix_len, layer_tail, layer_stride, m_stride, is_swa;
     float rope_theta, eps, scale;
     uint slot_ids[64];
+    uint worker_steps[64];
 };
 
 kernel void k_qk_rope_kv_swarm(
@@ -1102,7 +1104,8 @@ kernel void k_qk_rope_kv_swarm(
     threadgroup float sh[32];
     const uint h = gid.x;
     const uint m = gid.y;
-    const uint rope_p = a.prefix_len + a.step;
+    const uint w_step = a.worker_steps[m];
+    const uint rope_p = a.prefix_len + w_step;
     const bool is_q = (h < NH);
     const uint hi = is_q ? h : (h - NH);
     const uint stride_tok = is_q ? (NH * HD) : (NKV * HD);
@@ -1138,25 +1141,190 @@ kernel void k_qk_rope_kv_swarm(
         const uint slot = a.slot_ids[m];
         const ulong layer_base = (ulong(a.swarm_off_hi) << 32) | ulong(a.swarm_off_lo);
         const ulong stride_pos = (ulong)(NKV * HD);
-        const ulong worker_slab = (ulong)a.layer_tail * stride_pos;
+        const ulong worker_slab = (ulong)a.layer_stride * stride_pos;
         const ulong w_base = layer_base + (ulong)slot * 2ul * worker_slab;
-        const uint st = a.is_swa ? (a.step % a.layer_tail) : a.step;
+        const uint st = a.is_swa ? (w_step % a.layer_tail) : w_step;
         const ulong off = (ulong)st * stride_pos + (ulong)(hi * HD + tid);
-        SWARM_KV[w_base + off] = half(out_v);
-        SWARM_KV[w_base + worker_slab + off] = half(A[a.v_off + m * (NKV * HD) + hi * HD + tid]);
+        const half kh = half(out_v);
+        const half vh = half(A[a.v_off + m * (NKV * HD) + hi * HD + tid]);
+        SWARM_KV[w_base + off] = kh;
+        SWARM_KV[w_base + worker_slab + off] = vh;
+        if (a.is_swa != 0u && st < 64u) {
+            const ulong off_m = (ulong)(st + a.layer_tail) * stride_pos + (ulong)(hi * HD + tid);
+            SWARM_KV[w_base + off_m] = kh;
+            SWARM_KV[w_base + worker_slab + off_m] = vh;
+        }
     }
 }
 
 struct SwarmSdpaArgs {
     uint q_off, gate_off, out_off, scratch_off;
+    uint qh_off, tail_scratch_off;
     uint kv_off_lo, kv_off_hi;
     uint swarm_off_lo, swarm_off_hi;
-    uint kv_cap, kv_stride, prefix_len, step, layer_tail, n_splits, is_swa, out_half;
+    uint kv_cap, kv_stride, prefix_len, layer_tail, layer_stride;
+    uint n_splits, n_tail_splits, m_stride, is_swa, out_half;
     float scale;
     uint slot_ids[64];
+    uint worker_steps[64];
 };
 
-// Fallback serial SDPA for m == 1 or short prefix (<256 tok).
+// Metal 4 TensorOps GQA-16 Split-K FlashAttention over each worker's PRIVATE tail [t0..=w_step] in SWARM_KV!
+// Supports ALL 52 layers (39 SWA via +64 ring mirror + 13 Global NoPE)!
+// Grid: (NKV, m, n_tail_splits), TG = 128 (4 simdgroups).
+kernel void k_sdpa_swarm_tail_splitk(
+    device float * A [[buffer(2)]],
+    device const half * SWARM_KV [[buffer(7)]],
+    constant SwarmSdpaArgs & a [[buffer(5)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    constexpr int FA_QT = 16;
+    threadgroup float ss[FA_QT * FA_C];
+    threadgroup half  sp[FA_QT * FA_C];
+    threadgroup float sr[FA_QT];
+    threadgroup int   sf[4];
+    threadgroup int   sf_nz[4];
+
+    const uint kvh   = gid.x;
+    const uint w_idx = gid.y;
+    const uint sp_id = gid.z;
+
+    const uint slot     = a.slot_ids[w_idx];
+    const uint w_step   = a.worker_steps[w_idx];
+    const uint cur_pos  = a.prefix_len + w_step;
+    const uint start_p  = (a.is_swa != 0u && cur_pos >= SWA) ? (cur_pos - SWA + 1u) : 0u;
+    const uint t0       = (start_p > a.prefix_len) ? (start_p - a.prefix_len) : 0u;
+    const uint tail_len = w_step + 1u;
+    const uint span_t   = (tail_len > t0) ? (tail_len - t0) : 0u;
+    const uint n_blocks = (span_t + uint(FA_C) - 1u) / uint(FA_C);
+    const uint b0       = (n_blocks * sp_id) / a.n_tail_splits;
+    const uint b1       = (n_blocks * (sp_id + 1u)) / a.n_tail_splits;
+
+    const ulong slot_stride = uint(FA_QT) * (HD + 2u);
+    const ulong slot_base   = (ulong)((w_idx * NKV + kvh) * a.n_tail_splits + sp_id) * slot_stride;
+    device float * dst_o    = A + a.tail_scratch_off + slot_base;
+    device float * dst_ml   = dst_o + uint(FA_QT) * HD;
+
+    if (b0 >= b1) {
+        if (lane == 0) {
+            for (short jj = 0; jj < 4; ++jj) {
+                const uint j = uint(jj) * 4u + sg;
+                dst_ml[j * 2u + 0u] = -1e30f;
+                dst_ml[j * 2u + 1u] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    device half * q_ptr = ((device half *) (A + a.qh_off))
+        + (ulong)(kvh * a.m_stride + w_idx) * uint(FA_QT) * HD;
+
+    const ulong layer_base  = (ulong(a.swarm_off_hi) << 32) | ulong(a.swarm_off_lo);
+    const int stride_pos    = int(NKV * HD);
+    const ulong worker_slab = (ulong)a.layer_stride * (ulong)stride_pos;
+    const ulong w_base      = layer_base + (ulong)slot * 2ul * worker_slab;
+    device const half * k_base = SWARM_KV + w_base + (ulong)(kvh * HD);
+    device const half * v_base = SWARM_KV + w_base + worker_slab + (ulong)(kvh * HD);
+
+    auto tq = tensor(q_ptr, dextents<int32_t, 2>(128, FA_QT));
+    auto ts = tensor(ss, dextents<int32_t, 2>(FA_C, FA_QT));
+    auto tp = tensor(sp, dextents<int32_t, 2>(FA_C, FA_QT));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(FA_QT, FA_C, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        execution_simdgroups<4>> mm_qk;
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(FA_QT, 128, FA_C, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm_pv;
+
+    auto tv0 = tensor((device half *) v_base, dextents<int32_t, 2>(128, FA_C), array<int, 2>({1, stride_pos}));
+    auto co = mm_pv.template get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
+    for (short i = 0; i < co.get_capacity(); ++i) {
+        if (co.is_valid_element(i)) co[i] = 0.0f;
+    }
+
+    float M_row[4];
+    float S_row[4];
+    bool  H_row[4];
+    for (short jj = 0; jj < 4; ++jj) { M_row[jj] = -1e30f; S_row[jj] = 0.0f; H_row[jj] = false; }
+
+    for (uint bi = b1; bi > b0; --bi) {
+        const uint ic = t0 + (bi - 1u) * uint(FA_C);
+        const uint phys_ic = (a.is_swa != 0u) ? (ic % a.layer_tail) : ic;
+        {
+            auto tk = tensor((device half *) (k_base + (ulong)phys_ic * (ulong)stride_pos), dextents<int32_t, 2>(128, FA_C), array<int, 2>({1, stride_pos}));
+            mm_qk.run(tq, tk, ts);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        half p0_reg[4];
+        half p1_reg[4];
+        int sg_rescaled = 0;
+        int sg_nz = 0;
+        const bool v0 = (ic + lane) < tail_len;
+        const bool v1 = (ic + 32u + lane) < tail_len;
+        for (short jj = 0; jj < 4; ++jj) {
+            const uint j = uint(jj) * 4u + sg;
+            const float s0 = v0 ? ss[j * uint(FA_C) + lane] : -1e30f;
+            const float s1 = v1 ? ss[j * uint(FA_C) + 32u + lane] : -1e30f;
+            const float m = simd_max(max(s0, s1));
+            float ms = 1.0f;
+            if (!H_row[jj]) {
+                M_row[jj] = m;
+                H_row[jj] = true;
+                ms = 0.0f;
+                sg_rescaled = 1;
+            } else if (m > M_row[jj] + 8.0f) {
+                ms = exp(M_row[jj] - m);
+                M_row[jj] = m;
+                sg_rescaled = 1;
+            }
+            const half p0h = v0 ? half(exp(s0 - M_row[jj])) : half(0.0h);
+            const half p1h = v1 ? half(exp(s1 - M_row[jj])) : half(0.0h);
+            const float row_sum = simd_sum(float(p0h) + float(p1h));
+            S_row[jj] = S_row[jj] * ms + row_sum;
+            if (row_sum > 0.0f) sg_nz = 1;
+            p0_reg[jj] = p0h;
+            p1_reg[jj] = p1h;
+            if (lane == 0) sr[j] = ms;
+        }
+        if (lane == 0) { sf[sg] = sg_rescaled; sf_nz[sg] = sg_nz; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if ((sf_nz[0] | sf_nz[1] | sf_nz[2] | sf_nz[3]) != 0) {
+            if ((sf[0] | sf[1] | sf[2] | sf[3]) != 0) {
+                for (short i = 0; i < co.get_capacity(); ++i) {
+                    if (co.is_valid_element(i)) co[i] *= sr[co.get_multidimensional_index(i)[1]];
+                }
+            }
+            for (short jj = 0; jj < 4; ++jj) {
+                const uint j = uint(jj) * 4u + sg;
+                sp[j * uint(FA_C) + lane]       = p0_reg[jj];
+                sp[j * uint(FA_C) + 32u + lane] = p1_reg[jj];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            {
+                auto tv = tensor((device half *) (v_base + (ulong)phys_ic * (ulong)stride_pos), dextents<int32_t, 2>(128, FA_C), array<int, 2>({1, stride_pos}));
+                mm_pv.run(tp, tv, co);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    auto td = tensor(dst_o, dextents<int32_t, 2>(128, FA_QT), array<int, 2>({1, 128}));
+    co.store(td);
+    if (lane == 0) {
+        for (short jj = 0; jj < 4; ++jj) {
+            const uint j = uint(jj) * 4u + sg;
+            dst_ml[j * 2u + 0u] = M_row[jj];
+            dst_ml[j * 2u + 1u] = S_row[jj];
+        }
+    }
+}
+
+// Fallback serial SDPA for short prefix (<256 tok) + short tail (<256 tok).
 kernel void k_sdpa_swarm(
     device float * A [[buffer(2)]],
     device const half * KV [[buffer(3)]],
@@ -1167,7 +1335,8 @@ kernel void k_sdpa_swarm(
 ) {
     const uint h = gid.x;
     const uint m = gid.y;
-    const uint cur_pos = a.prefix_len + a.step;
+    const uint w_step = a.worker_steps[m];
+    const uint cur_pos = a.prefix_len + w_step;
     const uint kvh = h >> 4;
     const uint q_base = m * (NH * HD) + h * HD + lane * 4u;
     const float4 qd = *(device const float4 *) (A + a.q_off + q_base) * a.scale;
@@ -1196,10 +1365,10 @@ kernel void k_sdpa_swarm(
 
     const uint slot = a.slot_ids[m];
     const ulong layer_base = (ulong(a.swarm_off_hi) << 32) | ulong(a.swarm_off_lo);
-    const ulong worker_slab = (ulong)a.layer_tail * stride_pos;
+    const ulong worker_slab = (ulong)a.layer_stride * stride_pos;
     const ulong w_base = layer_base + (ulong)slot * 2ul * worker_slab;
     const uint t0 = (start_p > a.prefix_len) ? (start_p - a.prefix_len) : 0u;
-    for (uint t = t0; t <= a.step; t++) {
+    for (uint t = t0; t <= w_step; t++) {
         const uint st = a.is_swa ? (t % a.layer_tail) : t;
         const ulong off_kv = (ulong)st * stride_pos + (ulong)(kvh * HD + lane * 4u);
         const float4 kd = float4(*(device const half4 *) (SWARM_KV + w_base + off_kv));
@@ -1223,11 +1392,13 @@ kernel void k_sdpa_swarm(
     }
 }
 
-// Hydragen LSE merge: reduces k_sdpa_gqa_splitk shared-prefix partials from A_SPLIT,
-// then merges worker's unique suffix [t0..step] from SWARM_KV[slot_ids[m]] and applies sigmoid(gate).
+// Unified Hydragen + Private-Tail Split-K LSE merge:
+// Reduces shared-prefix partials (`n_splits`), private-tail partials (`n_tail_splits`),
+// and online-merges any unsplit prefix or tail span, then applies sigmoid(gate).
 // Grid: (NH, m, 1), TG = 32.
 kernel void k_sdpa_swarm_reduce(
     device float * A [[buffer(2)]],
+    device const half * KV [[buffer(3)]],
     device const half * SWARM_KV [[buffer(7)]],
     constant SwarmSdpaArgs & a [[buffer(5)]],
     uint2 gid [[threadgroup_position_in_grid]],
@@ -1235,30 +1406,45 @@ kernel void k_sdpa_swarm_reduce(
 ) {
     const uint h = gid.x;
     const uint m = gid.y;
+    const uint w_step = a.worker_steps[m];
     const uint kvh  = h >> 4;
     const uint gh   = h & 15u;
     const uint pair = m >> 1;
     const uint pt   = m & 1u;
     const uint row  = pt * 16u + gh;
 
-    const ulong slot_stride = uint(FA_Q) * (HD + 2u);
-    const ulong group_base = (ulong)((pair * NKV + kvh) * a.n_splits) * slot_stride;
-    device const float * base = A + a.scratch_off + group_base;
+    const ulong p_stride = uint(FA_Q) * (HD + 2u);
+    const ulong p_base   = (ulong)((pair * NKV + kvh) * a.n_splits) * p_stride;
+    device const float * p_ptr = A + a.scratch_off + p_base;
+
+    constexpr uint FA_QT = 16u;
+    const ulong t_stride = FA_QT * (HD + 2u);
+    const ulong t_base   = (ulong)((m * NKV + kvh) * a.n_tail_splits) * t_stride;
+    device const float * t_ptr = A + a.tail_scratch_off + t_base;
 
     float g_max = -1e30f;
     bool has_any = false;
     for (uint s = 0; s < a.n_splits; s++) {
-        const float ls = base[s * slot_stride + uint(FA_Q) * HD + row * 2u + 1u];
+        const float ls = p_ptr[s * p_stride + uint(FA_Q) * HD + row * 2u + 1u];
         if (ls > 0.0f) {
-            const float ms = base[s * slot_stride + uint(FA_Q) * HD + row * 2u];
+            const float ms = p_ptr[s * p_stride + uint(FA_Q) * HD + row * 2u];
             g_max = has_any ? max(g_max, ms) : ms;
             has_any = true;
         }
     }
+    for (uint s = 0; s < a.n_tail_splits; s++) {
+        const float ls = t_ptr[s * t_stride + FA_QT * HD + gh * 2u + 1u];
+        if (ls > 0.0f) {
+            const float ms = t_ptr[s * t_stride + FA_QT * HD + gh * 2u];
+            g_max = has_any ? max(g_max, ms) : ms;
+            has_any = true;
+        }
+    }
+
     float g_sum = 0.0f;
     float4 g_acc = float4(0.0f);
     for (uint s = 0; s < a.n_splits; s++) {
-        device const float * sp_slot = base + s * slot_stride;
+        device const float * sp_slot = p_ptr + s * p_stride;
         const float ms = sp_slot[uint(FA_Q) * HD + row * 2u + 0u];
         const float ls = sp_slot[uint(FA_Q) * HD + row * 2u + 1u];
         if (ls > 0.0f) {
@@ -1267,32 +1453,64 @@ kernel void k_sdpa_swarm_reduce(
             g_acc += *(device const float4 *) (sp_slot + row * HD + lane * 4u) * w;
         }
     }
+    for (uint s = 0; s < a.n_tail_splits; s++) {
+        device const float * sp_slot = t_ptr + s * t_stride;
+        const float ms = sp_slot[FA_QT * HD + gh * 2u + 0u];
+        const float ls = sp_slot[FA_QT * HD + gh * 2u + 1u];
+        if (ls > 0.0f) {
+            const float w = exp(ms - g_max);
+            g_sum += ls * w;
+            g_acc += *(device const float4 *) (sp_slot + gh * HD + lane * 4u) * w;
+        }
+    }
 
-    // Online LSE merge with worker's unique suffix [t0..step]
     const uint q_base = m * (NH * HD) + h * HD + lane * 4u;
-    const float4 qd = *(device const float4 *) (A + a.q_off + q_base) * a.scale;
-    const uint cur_pos = a.prefix_len + a.step;
+    const uint cur_pos = a.prefix_len + w_step;
     const uint start_p = (a.is_swa && cur_pos >= SWA) ? (cur_pos - SWA + 1u) : 0u;
-    const uint t0 = (start_p > a.prefix_len) ? (start_p - a.prefix_len) : 0u;
-
-    const uint slot = a.slot_ids[m];
-    const ulong layer_base = (ulong(a.swarm_off_hi) << 32) | ulong(a.swarm_off_lo);
     const ulong stride_pos = (ulong)(NKV * HD);
-    const ulong worker_slab = (ulong)a.layer_tail * stride_pos;
-    const ulong w_base = layer_base + (ulong)slot * 2ul * worker_slab;
 
-    for (uint t = t0; t <= a.step; t++) {
-        const uint st = a.is_swa ? (t % a.layer_tail) : t;
-        const ulong off_kv = (ulong)st * stride_pos + (ulong)(kvh * HD + lane * 4u);
-        const float4 kd = float4(*(device const half4 *) (SWARM_KV + w_base + off_kv));
-        const float score = simd_sum(dot(qd, kd));
-        const float4 vd = float4(*(device const half4 *) (SWARM_KV + w_base + worker_slab + off_kv));
-        const float m_new = (g_sum > 0.0f) ? max(g_max, score) : score;
-        const float alpha = (g_sum > 0.0f) ? exp(g_max - m_new) : 0.0f;
-        const float beta  = exp(score - m_new);
-        g_acc = g_acc * alpha + beta * vd;
-        g_sum = g_sum * alpha + beta;
-        g_max = m_new;
+    // Online LSE merge for short unsplit shared prefix (when n_splits == 0 && prefix_len > start_p)
+    if (a.n_splits == 0u && a.prefix_len > start_p) {
+        const float4 qd = *(device const float4 *) (A + a.q_off + q_base) * a.scale;
+        const ulong kv_base = (ulong(a.kv_off_hi) << 32) | ulong(a.kv_off_lo);
+        const ulong v_slab = kv_base + (ulong)a.kv_stride * stride_pos;
+        for (uint p = start_p; p < a.prefix_len; p++) {
+            const uint sp = a.is_swa ? (p % a.kv_cap) : p;
+            const ulong off_kv = (ulong)sp * stride_pos + (ulong)(kvh * HD + lane * 4u);
+            const float4 kd = float4(*(device const half4 *) (KV + kv_base + off_kv));
+            const float score = simd_sum(dot(qd, kd));
+            const float4 vd = float4(*(device const half4 *) (KV + v_slab + off_kv));
+            const float m_new = (g_sum > 0.0f) ? max(g_max, score) : score;
+            const float alpha = (g_sum > 0.0f) ? exp(g_max - m_new) : 0.0f;
+            const float beta  = exp(score - m_new);
+            g_acc = g_acc * alpha + beta * vd;
+            g_sum = g_sum * alpha + beta;
+            g_max = m_new;
+        }
+    }
+
+    // Online LSE merge for short or SWA unsplit private suffix (when n_tail_splits == 0)
+    if (a.n_tail_splits == 0u) {
+        const float4 qd = *(device const float4 *) (A + a.q_off + q_base) * a.scale;
+        const uint t0 = (start_p > a.prefix_len) ? (start_p - a.prefix_len) : 0u;
+        const uint slot = a.slot_ids[m];
+        const ulong layer_base = (ulong(a.swarm_off_hi) << 32) | ulong(a.swarm_off_lo);
+        const ulong worker_slab = (ulong)a.layer_stride * stride_pos;
+        const ulong w_base = layer_base + (ulong)slot * 2ul * worker_slab;
+
+        for (uint t = t0; t <= w_step; t++) {
+            const uint st = a.is_swa ? (t % a.layer_tail) : t;
+            const ulong off_kv = (ulong)st * stride_pos + (ulong)(kvh * HD + lane * 4u);
+            const float4 kd = float4(*(device const half4 *) (SWARM_KV + w_base + off_kv));
+            const float score = simd_sum(dot(qd, kd));
+            const float4 vd = float4(*(device const half4 *) (SWARM_KV + w_base + worker_slab + off_kv));
+            const float m_new = (g_sum > 0.0f) ? max(g_max, score) : score;
+            const float alpha = (g_sum > 0.0f) ? exp(g_max - m_new) : 0.0f;
+            const float beta  = exp(score - m_new);
+            g_acc = g_acc * alpha + beta * vd;
+            g_sum = g_sum * alpha + beta;
+            g_max = m_new;
+        }
     }
 
     const float4 attn_v = g_acc / max(g_sum, 1e-20f);

@@ -402,13 +402,18 @@ impl DFlash2 {
         self.min_valid_pos = self.injected_pos;
     }
 
-    pub fn save_checkpoint(&self, ckpt: &mut DraftCheckpoint) {
+    pub fn try_save_checkpoint(&self, ckpt: &mut DraftCheckpoint) -> bool {
         let len = self.kv_buf.length();
-        let dst = ckpt.kv_buf.get_or_insert_with(|| self.gpu.buffer(len));
+        if ckpt.kv_buf.is_none() {
+            let Some(buf) = self.gpu.try_buffer(len) else { return false; };
+            ckpt.kv_buf = Some(buf);
+        }
+        let dst = ckpt.kv_buf.as_ref().unwrap();
         self.gpu.blit_copies(&[(&self.kv_buf, 0, dst, 0, len)], "dflash2_save_ckpt");
         ckpt.injected_pos = self.injected_pos;
         ckpt.max_written_pos = self.max_written_pos;
         ckpt.min_valid_pos = self.min_valid_pos;
+        true
     }
 
     pub fn restore_checkpoint(&mut self, ckpt: &DraftCheckpoint) {

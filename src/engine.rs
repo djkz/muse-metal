@@ -18,6 +18,9 @@ pub const MAX_BATCH: usize = 64;
 pub const MAX_VERIFY: usize = 16;
 pub const SWA_CAP: usize = SWA + 512; // 2560: protects SWA ring across 64-tok prefill batches & 512-tok tail rewinds!
 pub const SPLITS: usize = 32;
+pub const INITIAL_GLOBAL_KV_CAP: usize = 8192; // ~0.20 GiB initial KV (grows dynamically up to native max_ctx!)
+const GLOBAL_KV_STEP: usize = 32768;           // linear growth step past 65536 (~0.41 GiB/step)
+const SWARM_GROW_STEP: usize = 8192;           // linear growth step past 16384 in try_grow_swarm
 pub const DFLASH_TAPS: [usize; 5] = [2, 14, 26, 38, 50];
 
 const KERNEL_SRC: &str = include_str!("muse.metal");
@@ -51,6 +54,7 @@ const KERNELS: &[&str] = &[
     "k_compact_tree_kv",
     "k_qk_rope_kv_swarm",
     "k_sdpa_swarm",
+    "k_sdpa_swarm_tail_splitk",
     "k_sdpa_swarm_reduce",
 ];
 
@@ -82,6 +86,7 @@ const KERNELS: &[&str] = &[
     tree_mode: u32,
     tree_depth: [u32; 16],
     tree_mask: [u32; 16],
+    worker_steps: [u32; 64],
 }
 #[repr(C)] #[derive(Clone, Copy)] struct CompactKvLayer {
     kv_off_lo: u32, kv_off_hi: u32, kv_cap: u32, kv_stride: u32, is_swa: u32,
@@ -99,17 +104,21 @@ const KERNELS: &[&str] = &[
 #[repr(C)] struct SwarmQkArgs {
     q_off: u32, k_off: u32, v_off: u32, qn_off: u32, kn_off: u32, qh_off: u32,
     swarm_off_lo: u32, swarm_off_hi: u32,
-    prefix_len: u32, step: u32, layer_tail: u32, m_stride: u32, is_swa: u32,
+    prefix_len: u32, layer_tail: u32, layer_stride: u32, m_stride: u32, is_swa: u32,
     rope_theta: f32, eps: f32, scale: f32,
     slot_ids: [u32; 64],
+    worker_steps: [u32; 64],
 }
 #[repr(C)] struct SwarmSdpaArgs {
     q_off: u32, gate_off: u32, out_off: u32, scratch_off: u32,
+    qh_off: u32, tail_scratch_off: u32,
     kv_off_lo: u32, kv_off_hi: u32,
     swarm_off_lo: u32, swarm_off_hi: u32,
-    kv_cap: u32, kv_stride: u32, prefix_len: u32, step: u32, layer_tail: u32, n_splits: u32, is_swa: u32, out_half: u32,
+    kv_cap: u32, kv_stride: u32, prefix_len: u32, layer_tail: u32, layer_stride: u32,
+    n_splits: u32, n_tail_splits: u32, m_stride: u32, is_swa: u32, out_half: u32,
     scale: f32,
     slot_ids: [u32; 64],
+    worker_steps: [u32; 64],
 }
 
 /// Elastic shared-prefix multi-worker swarm state (up to `MAX_BATCH = 64` parallel Muse-30B workers!).
@@ -124,7 +133,7 @@ pub struct SwarmState {
     pub layer_kv_off_halves: Vec<u64>,
     pub kv_bytes: usize,
     pub prefix_len: usize,
-    pub step: usize,
+    pub worker_steps: Vec<usize>,
     pub n_vocab: usize,
 }
 impl SwarmState {
@@ -217,6 +226,9 @@ pub struct MusePromptCheckpoint {
 }
 
 impl MusePromptCheckpoint {
+    pub fn is_valid(&self) -> bool {
+        self.swa_kv.is_some() && self.pos > 0
+    }
     pub fn clear(&mut self) {
         self.pos = 0;
         self.max_written_pos = 0;
@@ -269,6 +281,7 @@ pub struct MuseEngine {
     p_compact_kv: Pso,
     p_qk_rope_swarm: Pso,
     p_sdpa_swarm: Pso,
+    p_sdpa_swarm_tail_splitk: Pso,
     p_sdpa_swarm_reduce: Pso,
     layers: Vec<Layer>,
     pub emb: WRef,
@@ -276,6 +289,8 @@ pub struct MuseEngine {
     out_norm_off: u32,
     pub n_vocab: usize,
     pub max_ctx: usize,
+    pub global_kv_cap: usize,
+    pub kv_bytes: usize,
     pub pos: usize,
     max_written_pos: usize,
     valid_logits: usize,
@@ -333,13 +348,15 @@ impl MuseEngine {
         };
 
         let out_norm_off = push_norm("output_norm.weight", E);
+        let global_kv_cap = INITIAL_GLOBAL_KV_CAP.min(max_ctx).max(1);
         let mut layers = Vec::with_capacity(n_layer);
         let mut kv_off_halves: u64 = 0;
 
         for il in 0..n_layer {
             let is_swa = swa_pattern[il];
             // Pad EVERY KV slab by +64 slots (SWA mirrors [0..64) at [kv_cap..kv_cap+64)) so static FA_C=64 tensor loads never wrap or OOB!
-            let kv_cap = if is_swa { SWA_CAP } else { max_ctx };
+            // Global NoPE layers start at `global_kv_cap` (8K -> ~0.20 GiB) and grow dynamically on demand up to native `max_ctx` (1M)!
+            let kv_cap = if is_swa { SWA_CAP } else { global_kv_cap };
             let kv_stride = kv_cap + 64;
             let layer = Layer {
                 is_swa,
@@ -406,11 +423,12 @@ impl MuseEngine {
         let p_compact_kv = gpu.pso("k_compact_tree_kv");
         let p_qk_rope_swarm = gpu.pso("k_qk_rope_kv_swarm");
         let p_sdpa_swarm = gpu.pso("k_sdpa_swarm");
+        let p_sdpa_swarm_tail_splitk = gpu.pso("k_sdpa_swarm_tail_splitk");
         let p_sdpa_swarm_reduce = gpu.pso("k_sdpa_swarm_reduce");
 
         let n_global = layers.iter().filter(|l| !l.is_swa).count();
         eprintln!(
-            "[muse-metal v1] loaded {} ({:.2} GiB mmap, {} layers: {} SWA-{}(cap={}) + {} Global NoPE, KV {:.2} GiB @ ctx={}) in {:.1}ms",
+            "[muse-metal v6.4] loaded {} ({:.2} GiB mmap, {} layers: {} SWA-{}(cap={}) + {} Global NoPE, KV {:.2} GiB @ cap={} / max_ctx={}, GPU alloc={:.2}/{:.2} GiB) in {:.1}ms",
             path,
             gguf.file_len as f64 / (1024.0 * 1024.0 * 1024.0),
             n_layer,
@@ -419,7 +437,10 @@ impl MuseEngine {
             SWA_CAP,
             n_global,
             kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            global_kv_cap,
             max_ctx,
+            gpu.current_allocated_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            gpu.recommended_working_set_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             t0.elapsed().as_secs_f64() * 1000.0
         );
 
@@ -429,11 +450,111 @@ impl MuseEngine {
             p_gemm64_q8, p_gemm64_q5, p_gemm64_q4k, p_gemm64_bf16,
             p_qk_rope_kv, p_sdpa_gated, p_sdpa_splitk, p_sdpa_reduce, p_sdpa_gqa_splitk, p_sdpa_gqa_reduce,
             p_swiglu, p_copy_tap, p_lm_head, p_lm_q8, p_lm_q4k, p_lm_bf16, p_softcap, p_cast_f16, p_compact_kv,
-            p_qk_rope_swarm, p_sdpa_swarm, p_sdpa_swarm_reduce,
-            layers, emb, out_w, out_norm_off, n_vocab, max_ctx, pos: 0,
+            p_qk_rope_swarm, p_sdpa_swarm, p_sdpa_swarm_tail_splitk, p_sdpa_swarm_reduce,
+            layers, emb, out_w, out_norm_off, n_vocab, max_ctx, global_kv_cap, kv_bytes, pos: 0,
             max_written_pos: 0, valid_logits: 0, valid_taps: 0,
             rms_eps, post_norm_eps, rope_theta, logit_scale, softcap,
         })
+    }
+
+    pub fn next_global_kv_cap(needed_tokens: usize, max_ctx: usize) -> usize {
+        let floor = INITIAL_GLOBAL_KV_CAP.min(max_ctx).max(1);
+        if needed_tokens <= floor {
+            return floor;
+        }
+        let target = if needed_tokens <= 65_536 {
+            needed_tokens.next_power_of_two()
+        } else {
+            needed_tokens.div_ceil(GLOBAL_KV_STEP) * GLOBAL_KV_STEP
+        };
+        target.min(max_ctx)
+    }
+
+    fn kv_layout_for(&self, global_cap: usize) -> (Vec<(u64, u32, u32)>, usize) {
+        let mut meta = Vec::with_capacity(self.layers.len());
+        let mut off_halves: u64 = 0;
+        for l in &self.layers {
+            let kv_cap = if l.is_swa { SWA_CAP } else { global_cap };
+            let kv_stride = kv_cap + 64;
+            meta.push((off_halves, kv_cap as u32, kv_stride as u32));
+            off_halves += 2u64 * (kv_stride as u64) * (KV_DIM as u64);
+        }
+        (meta, (off_halves as usize) * 2)
+    }
+
+    fn try_resize_kv(&mut self, new_cap: usize) -> bool {
+        let floor = INITIAL_GLOBAL_KV_CAP.min(self.max_ctx).max(1);
+        if new_cap < floor || new_cap > self.max_ctx || new_cap < self.pos || new_cap < self.max_written_pos {
+            return false;
+        }
+        if new_cap == self.global_kv_cap {
+            return true;
+        }
+        let (new_meta, new_bytes) = self.kv_layout_for(new_cap);
+        let Some(new_buf) = self.gpu.try_buffer_replacing(new_bytes, self.kv_bytes) else {
+            return false;
+        };
+        if self.max_written_pos > 0 {
+            let copy_global = self.max_written_pos.min(self.global_kv_cap);
+            unsafe {
+                let src_ptr = self.kv_buf.contents().as_ptr() as *const u16;
+                let dst_ptr = new_buf.contents().as_ptr() as *mut u16;
+                for (il, l) in self.layers.iter().enumerate() {
+                    let (dst_off, _dst_cap, dst_stride) = new_meta[il];
+                    let old_base = l.kv_off_halves as usize;
+                    let dst_base = dst_off as usize;
+                    if l.is_swa {
+                        let n_h = 2 * (l.kv_stride as usize) * KV_DIM;
+                        std::ptr::copy_nonoverlapping(src_ptr.add(old_base), dst_ptr.add(dst_base), n_h);
+                    } else if copy_global > 0 {
+                        let valid_h = copy_global * KV_DIM;
+                        let old_slab = (l.kv_stride as usize) * KV_DIM;
+                        let dst_slab = (dst_stride as usize) * KV_DIM;
+                        std::ptr::copy_nonoverlapping(src_ptr.add(old_base), dst_ptr.add(dst_base), valid_h);
+                        std::ptr::copy_nonoverlapping(
+                            src_ptr.add(old_base + old_slab),
+                            dst_ptr.add(dst_base + dst_slab),
+                            valid_h,
+                        );
+                    }
+                }
+            }
+        }
+        for (il, l) in self.layers.iter_mut().enumerate() {
+            let (off, cap, stride) = new_meta[il];
+            l.kv_off_halves = off;
+            l.kv_cap = cap;
+            l.kv_stride = stride;
+        }
+        self.kv_buf = new_buf;
+        self.global_kv_cap = new_cap;
+        self.kv_bytes = new_bytes;
+        true
+    }
+
+    /// Dynamically grow `self.kv_buf` to fit at least `needed_tokens` Global NoPE positions (up to native `max_ctx`).
+    pub fn try_grow_kv(&mut self, needed_tokens: usize) -> bool {
+        if needed_tokens > self.max_ctx {
+            return false;
+        }
+        if needed_tokens <= self.global_kv_cap {
+            return true;
+        }
+        let new_cap = Self::next_global_kv_cap(needed_tokens, self.max_ctx);
+        self.try_resize_kv(new_cap)
+    }
+
+    /// Reclaim unused Global NoPE headroom in `self.kv_buf` while preserving all live KV `[0..max_written_pos)`.
+    pub fn try_shrink_kv_to(&mut self, min_tokens: usize) -> bool {
+        let req = min_tokens.max(self.pos).max(self.max_written_pos);
+        if req > self.max_ctx {
+            return false;
+        }
+        let new_cap = Self::next_global_kv_cap(req, self.max_ctx);
+        if new_cap >= self.global_kv_cap {
+            return true;
+        }
+        self.try_resize_kv(new_cap)
     }
 
     pub fn reset(&mut self) {
@@ -463,29 +584,38 @@ impl MuseEngine {
         self.valid_logits = 0;
     }
 
-    /// GPU-blitted Turn-Start Checkpoint of ONLY the 39 SWA-2048 ring slabs (~99.94 MiB, ~0.2ms blit!).
+    /// Fallible GPU-blitted Turn-Start Checkpoint of the 39 SWA-2048 ring slabs (~99.94 MiB, ~0.2ms blit!).
     /// The 13 Global NoPE layers are linear [0..pos) and never overwrite positions < ckpt.pos during generation.
-    pub fn save_checkpoint(&self, ckpt: &mut MusePromptCheckpoint) {
+    pub fn try_save_checkpoint(&self, ckpt: &mut MusePromptCheckpoint) -> bool {
         let mut total_bytes = 0usize;
         for l in &self.layers {
             if l.is_swa {
                 total_bytes += 2 * (l.kv_stride as usize) * KV_DIM * 2;
             }
         }
-        let dst = ckpt.swa_kv.get_or_insert_with(|| self.gpu.buffer(total_bytes));
+        if ckpt.swa_kv.is_none() {
+            let Some(buf) = self.gpu.try_buffer(total_bytes) else { return false; };
+            ckpt.swa_kv = Some(buf);
+        }
+        let dst = ckpt.swa_kv.as_ref().unwrap();
         let mut copies = Vec::with_capacity(self.layers.len());
         let mut dst_off = 0usize;
         for l in &self.layers {
             if l.is_swa {
                 let src_off = (l.kv_off_halves as usize) * 2;
                 let sz = 2 * (l.kv_stride as usize) * KV_DIM * 2;
-                copies.push((&self.kv_buf, src_off, &*dst, dst_off, sz));
+                copies.push((&self.kv_buf, src_off, dst, dst_off, sz));
                 dst_off += sz;
             }
         }
         self.gpu.blit_copies(&copies, "muse_save_ckpt");
         ckpt.pos = self.pos;
         ckpt.max_written_pos = self.max_written_pos;
+        true
+    }
+
+    pub fn save_checkpoint(&self, ckpt: &mut MusePromptCheckpoint) {
+        assert!(self.try_save_checkpoint(ckpt), "failed to allocate SWA checkpoint buffer");
     }
 
     pub fn restore_checkpoint(&mut self, ckpt: &MusePromptCheckpoint) {
@@ -649,6 +779,12 @@ impl MuseEngine {
         assert!(logits_mode <= 2, "invalid logits_mode {logits_mode} (expected 0, 1, or 2)");
         assert!(logits_mode != 2 || m <= MAX_VERIFY, "logits_mode=2 requires m <= {MAX_VERIFY} (got {m})");
         assert!(self.pos + m <= self.max_ctx, "context full ({} + {} > {})", self.pos, m, self.max_ctx);
+        assert!(
+            self.try_grow_kv(self.pos + m),
+            "failed growing KV buffer to {} tokens (cur cap={})",
+            self.pos + m,
+            self.global_kv_cap
+        );
         for &tok in tokens {
             assert!((tok as usize) < self.n_vocab, "token id {tok} >= vocab {}", self.n_vocab);
         }
@@ -753,7 +889,7 @@ impl MuseEngine {
                     kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
                     kv_cap: l.kv_cap, kv_stride: l.kv_stride, pos0: self.pos as u32, m_tokens: m as u32,
                     n_splits: n_splits as u32, is_swa: u32::from(l.is_swa), m_stride: m_stride as u32, scale,
-                    tree_mode, tree_depth, tree_mask,
+                    tree_mode, tree_depth, tree_mask, worker_steps: [0u32; 64],
                 };
                 enc.pso(&self.p_sdpa_gqa_splitk);
                 enc.bytes(&ga, 5);
@@ -892,18 +1028,21 @@ impl MuseEngine {
         self.forward_batch(&[tok_id], u8::from(compute_logits), false);
     }
 
-    /// Allocate an elastic shared-prefix swarm of up to `max_workers` (`1..=64`) sharing `[0..self.pos)` with ZERO copies!
+    /// Fallibly allocate an elastic shared-prefix swarm of up to `max_workers` (`1..=64`) sharing `[0..self.pos)` with ZERO copies!
     /// SWA layers cap per-worker tail storage at `min(max_tail, SWA)`; Global NoPE layers start at `min(max_tail, SWA)`
     /// and grow geometrically on demand via `try_grow_swarm` (Rule 3: zero artificial caps, zero upfront OOM!).
-    pub fn init_swarm(&self, max_workers: usize, max_tail: usize) -> SwarmState {
-        assert!(max_workers >= 1 && max_workers <= MAX_BATCH, "max_workers {max_workers} out of 1..={MAX_BATCH}");
-        assert!(max_tail >= 1 && self.pos + max_tail <= self.max_ctx);
+    pub fn try_init_swarm(&self, max_workers: usize, max_tail: usize) -> Option<SwarmState> {
+        if max_workers < 1 || max_workers > MAX_BATCH || max_tail < 1 || self.pos + max_tail > self.max_ctx {
+            return None;
+        }
         let global_cap = max_tail.min(SWA);
         let (layer_tail, layer_kv_off_halves, kv_bytes) = self.swarm_layout(max_workers, global_cap);
         let logits_bytes = max_workers * self.n_vocab * 4;
-        SwarmState {
-            kv_buf: self.gpu.buffer(kv_bytes),
-            logits_buf: self.gpu.buffer(logits_bytes),
+        let kv_buf = self.gpu.try_buffer(kv_bytes)?;
+        let logits_buf = self.gpu.try_buffer(logits_bytes)?;
+        Some(SwarmState {
+            kv_buf,
+            logits_buf,
             max_workers,
             active_m: max_workers,
             max_tail,
@@ -912,9 +1051,16 @@ impl MuseEngine {
             layer_kv_off_halves,
             kv_bytes,
             prefix_len: self.pos,
-            step: 0,
+            worker_steps: vec![0; max_workers],
             n_vocab: self.n_vocab,
-        }
+        })
+    }
+
+    pub fn init_swarm(&self, max_workers: usize, max_tail: usize) -> SwarmState {
+        assert!(max_workers >= 1 && max_workers <= MAX_BATCH, "max_workers {max_workers} out of 1..={MAX_BATCH}");
+        assert!(max_tail >= 1 && self.pos + max_tail <= self.max_ctx);
+        self.try_init_swarm(max_workers, max_tail)
+            .expect("swarm kv/logits allocation failed")
     }
 
     fn swarm_layout(&self, max_workers: usize, global_cap: usize) -> (Vec<usize>, Vec<u64>, usize) {
@@ -922,37 +1068,48 @@ impl MuseEngine {
         let mut layer_kv_off_halves = Vec::with_capacity(self.layers.len());
         let mut off_halves: u64 = 0;
         for l in &self.layers {
+            // `layer_tail` is the logical ring/slab capacity; every layer allocates `layer_tail + 64` stride
+            // (SWA +64 wrap mirror, Global NoPE +64 FA tile pad) for ALL-52-layer k_sdpa_swarm_tail_splitk!
             let lt = if l.is_swa { global_cap.min(SWA) } else { global_cap };
+            let lstride = lt + 64;
             layer_tail.push(lt);
             layer_kv_off_halves.push(off_halves);
-            off_halves += (max_workers as u64) * 2u64 * (lt as u64) * (KV_DIM as u64);
+            off_halves += (max_workers as u64) * 2u64 * (lstride as u64) * (KV_DIM as u64);
         }
         (layer_tail, layer_kv_off_halves, (off_halves as usize) * 2)
     }
 
-    /// Geometrically double Global NoPE tail capacity on demand; returns `false` if hardware `MTLBuffer` limit is hit.
-    pub fn try_grow_swarm(&self, swarm: &mut SwarmState) -> bool {
-        if swarm.step < swarm.global_cap { return true; }
+    /// Grow Global NoPE tail capacity on demand (doubling up to 16K, then 8K steps to avoid 2x OOM cliffs);
+    /// returns `false` if Metal working-set / `MTLBuffer` limit is hit.
+    pub fn try_grow_swarm(&self, swarm: &mut SwarmState, needed_step: usize) -> bool {
+        if needed_step < swarm.global_cap { return true; }
         if swarm.global_cap >= swarm.max_tail { return false; }
-        let new_cap = (swarm.global_cap * 2).min(swarm.max_tail);
+        let req = needed_step + 1;
+        let grown = if req <= 16_384 && swarm.global_cap < 16_384 {
+            (swarm.global_cap * 2).min(16_384).max(req)
+        } else {
+            req.max(swarm.global_cap + SWARM_GROW_STEP).div_ceil(SWARM_GROW_STEP) * SWARM_GROW_STEP
+        };
+        let new_cap = grown.min(swarm.max_tail);
         let (new_lt, new_offs, new_bytes) = self.swarm_layout(swarm.max_workers, new_cap);
-        let Some(new_buf) = self.gpu.try_buffer(new_bytes) else { return false; };
+        let Some(new_buf) = self.gpu.try_buffer_replacing(new_bytes, swarm.kv_bytes) else { return false; };
         unsafe {
             let src_ptr = swarm.kv_buf.contents().as_ptr() as *const u16;
             let dst_ptr = new_buf.contents().as_ptr() as *mut u16;
             for (il, l) in self.layers.iter().enumerate() {
-                let old_lt = swarm.layer_tail[il];
-                let dst_lt = new_lt[il];
+                let old_stride = swarm.layer_tail[il] + 64;
+                let dst_stride = new_lt[il] + 64;
                 let old_base = swarm.layer_kv_off_halves[il] as usize;
                 let dst_base = new_offs[il] as usize;
                 if l.is_swa {
-                    let n_h = swarm.max_workers * 2 * old_lt * KV_DIM;
+                    let n_h = swarm.max_workers * 2 * old_stride * KV_DIM;
                     std::ptr::copy_nonoverlapping(src_ptr.add(old_base), dst_ptr.add(dst_base), n_h);
                 } else {
-                    let old_slab = old_lt * KV_DIM;
-                    let dst_slab = dst_lt * KV_DIM;
-                    let valid_h = swarm.step * KV_DIM;
+                    let old_slab = old_stride * KV_DIM;
+                    let dst_slab = dst_stride * KV_DIM;
                     for w in 0..swarm.max_workers {
+                        let valid_h = swarm.worker_steps[w] * KV_DIM;
+                        if valid_h == 0 { continue; }
                         let s_w = old_base + w * 2 * old_slab;
                         let d_w = dst_base + w * 2 * dst_slab;
                         std::ptr::copy_nonoverlapping(src_ptr.add(s_w), dst_ptr.add(d_w), valid_h);
@@ -969,6 +1126,152 @@ impl MuseEngine {
         true
     }
 
+    /// Chunked `M <= 64` Metal 4 TensorOps append for one worker's private tokens into `SWARM_KV[slot, cur..cur+len)`.
+    /// Works for BOTH initial suffix (`cur == 0`) AND resumable multi-turn tool-result appends (`cur > 0`),
+    /// preserving `[0..prefix_len)` and restoring `base_ckpt` afterward so `self.kv_buf` stays clean!
+    pub fn append_swarm_tokens(
+        &mut self,
+        swarm: &mut SwarmState,
+        slot: usize,
+        tokens: &[u32],
+        base_ckpt: &MusePromptCheckpoint,
+    ) -> Option<Vec<f32>> {
+        if slot >= swarm.max_workers || tokens.is_empty() || !base_ckpt.is_valid() || base_ckpt.pos != swarm.prefix_len {
+            return None;
+        }
+        let p_len = swarm.prefix_len;
+        let cur_step = swarm.worker_steps[slot];
+        let len = tokens.len();
+        let new_step = cur_step.checked_add(len)?;
+        if new_step > swarm.max_tail || p_len.checked_add(new_step)? > self.max_ctx {
+            return None;
+        }
+        for &tok in tokens {
+            if (tok as usize) >= self.n_vocab {
+                return None;
+            }
+        }
+        if !self.try_grow_kv(p_len + new_step) {
+            return None;
+        }
+        if new_step > swarm.global_cap && !self.try_grow_swarm(swarm, new_step - 1) {
+            return None;
+        }
+
+        // Always start from clean prefix checkpoint `[0..p_len)` so SWA ring & +64 mirror are exact.
+        if self.pos != p_len || self.max_written_pos != p_len {
+            if self.pos >= base_ckpt.pos {
+                self.restore_checkpoint(base_ckpt);
+            } else {
+                return None;
+            }
+        }
+
+        let tok_bytes = KV_DIM * 2;
+        if cur_step > 0 {
+            // Stage slot's existing private KV `[0..cur_step)` into `self.kv_buf[p_len .. p_len + cur_step)`.
+            let mut in_copies = Vec::with_capacity(self.layers.len() * 4);
+            for (il, l) in self.layers.iter().enumerate() {
+                let lt = swarm.layer_tail[il];
+                let lstride = lt + 64;
+                let sw_layer_bytes = (swarm.layer_kv_off_halves[il] as usize) * 2;
+                let sw_slab_bytes = lstride * tok_bytes;
+                let sw_k_base = sw_layer_bytes + slot * 2 * sw_slab_bytes;
+                let sw_v_base = sw_k_base + sw_slab_bytes;
+                let eng_k_base = (l.kv_off_halves as usize) * 2;
+                let eng_v_base = eng_k_base + (l.kv_stride as usize) * tok_bytes;
+
+                if !l.is_swa {
+                    let sz = cur_step * tok_bytes;
+                    in_copies.push((&swarm.kv_buf, sw_k_base, &self.kv_buf, eng_k_base + p_len * tok_bytes, sz));
+                    in_copies.push((&swarm.kv_buf, sw_v_base, &self.kv_buf, eng_v_base + p_len * tok_bytes, sz));
+                } else {
+                    let kv_cap = l.kv_cap as usize;
+                    let keep = cur_step.min(SWA);
+                    let mut t = cur_step - keep;
+                    while t < cur_step {
+                        let src_r = t % lt;
+                        let dst_r = (p_len + t) % kv_cap;
+                        let run = (cur_step - t).min(lt - src_r).min(kv_cap - dst_r);
+                        let sz = run * tok_bytes;
+                        in_copies.push((&swarm.kv_buf, sw_k_base + src_r * tok_bytes, &self.kv_buf, eng_k_base + dst_r * tok_bytes, sz));
+                        in_copies.push((&swarm.kv_buf, sw_v_base + src_r * tok_bytes, &self.kv_buf, eng_v_base + dst_r * tok_bytes, sz));
+                        if dst_r < 64 {
+                            let m_run = run.min(64 - dst_r);
+                            let m_sz = m_run * tok_bytes;
+                            in_copies.push((&swarm.kv_buf, sw_k_base + src_r * tok_bytes, &self.kv_buf, eng_k_base + (kv_cap + dst_r) * tok_bytes, m_sz));
+                            in_copies.push((&swarm.kv_buf, sw_v_base + src_r * tok_bytes, &self.kv_buf, eng_v_base + (kv_cap + dst_r) * tok_bytes, m_sz));
+                        }
+                        t += run;
+                    }
+                }
+            }
+            self.gpu.blit_copies(&in_copies, "swarm_stage_in");
+            self.pos = p_len + cur_step;
+            self.max_written_pos = p_len + cur_step;
+            self.valid_logits = 0;
+            self.valid_taps = 0;
+        }
+
+        self.prefill(tokens, MAX_BATCH);
+        let logits = self.logits().to_vec();
+
+        // Blit newly produced KV `[p_len + cur_step .. p_len + new_step)` back into `swarm.kv_buf[slot]`.
+        let mut copies = Vec::with_capacity(self.layers.len() * 4);
+        for (il, l) in self.layers.iter().enumerate() {
+            let lt = swarm.layer_tail[il];
+            let lstride = lt + 64;
+            let sw_layer_bytes = (swarm.layer_kv_off_halves[il] as usize) * 2;
+            let sw_slab_bytes = lstride * tok_bytes;
+            let sw_k_base = sw_layer_bytes + slot * 2 * sw_slab_bytes;
+            let sw_v_base = sw_k_base + sw_slab_bytes;
+            let eng_k_base = (l.kv_off_halves as usize) * 2;
+            let eng_v_base = eng_k_base + (l.kv_stride as usize) * tok_bytes;
+
+            if !l.is_swa {
+                let sz = len * tok_bytes;
+                copies.push((&self.kv_buf, eng_k_base + (p_len + cur_step) * tok_bytes, &swarm.kv_buf, sw_k_base + cur_step * tok_bytes, sz));
+                copies.push((&self.kv_buf, eng_v_base + (p_len + cur_step) * tok_bytes, &swarm.kv_buf, sw_v_base + cur_step * tok_bytes, sz));
+            } else {
+                let kv_cap = l.kv_cap as usize;
+                let keep = len.min(SWA);
+                let mut t = new_step - keep;
+                while t < new_step {
+                    let src_r = (p_len + t) % kv_cap;
+                    let dst_r = t % lt;
+                    let run = (new_step - t).min(kv_cap - src_r).min(lt - dst_r);
+                    let sz = run * tok_bytes;
+                    copies.push((&self.kv_buf, eng_k_base + src_r * tok_bytes, &swarm.kv_buf, sw_k_base + dst_r * tok_bytes, sz));
+                    copies.push((&self.kv_buf, eng_v_base + src_r * tok_bytes, &swarm.kv_buf, sw_v_base + dst_r * tok_bytes, sz));
+                    // Maintain +64 wrap mirror `[lt .. lt + 64)` for any written ring positions in `[0 .. 64)`.
+                    if dst_r < 64 {
+                        let m_run = run.min(64 - dst_r);
+                        let m_sz = m_run * tok_bytes;
+                        copies.push((&self.kv_buf, eng_k_base + src_r * tok_bytes, &swarm.kv_buf, sw_k_base + (lt + dst_r) * tok_bytes, m_sz));
+                        copies.push((&self.kv_buf, eng_v_base + src_r * tok_bytes, &swarm.kv_buf, sw_v_base + (lt + dst_r) * tok_bytes, m_sz));
+                    }
+                    t += run;
+                }
+            }
+        }
+        self.gpu.blit_copies(&copies, "swarm_copy_append");
+        swarm.worker_steps[slot] = new_step;
+        self.restore_checkpoint(base_ckpt);
+        Some(logits)
+    }
+
+    /// Chunked `M <= 64` Metal 4 TensorOps prefill for one worker's initial suffix into `SWARM_KV[slot, 0..len)`.
+    pub fn prefill_swarm_suffix(
+        &mut self,
+        swarm: &mut SwarmState,
+        slot: usize,
+        suffix: &[u32],
+        base_ckpt: &MusePromptCheckpoint,
+    ) -> Option<Vec<f32>> {
+        assert!(swarm.worker_steps[slot] == 0, "prefill_swarm_suffix requires worker_steps[{slot}] == 0");
+        self.append_swarm_tokens(swarm, slot, suffix, base_ckpt)
+    }
+
     pub fn forward_swarm_step(&self, swarm: &mut SwarmState, tokens: &[u32]) {
         let slots: Vec<u32> = (0..tokens.len() as u32).collect();
         self.forward_swarm_step_slots(swarm, &slots, tokens, None);
@@ -976,7 +1279,7 @@ impl MuseEngine {
 
     /// Execute ONE synchronized forward step for `m = active_slots.len()` active swarm workers (`1..=max_workers`)
     /// using Hydragen Metal 4 TensorOps (`k_sdpa_gqa_splitk` + `k_sdpa_swarm_reduce`) over the shared prefix `[0..prefix_len)`
-    /// and zero-copy elastic `slot_ids[64]` compaction for finished workers!
+    /// with per-worker heterogeneous `worker_steps[64]` and zero-copy elastic `slot_ids[64]` compaction!
     pub fn forward_swarm_step_slots(
         &self,
         swarm: &mut SwarmState,
@@ -986,17 +1289,24 @@ impl MuseEngine {
     ) {
         let m = tokens.len();
         assert!(m >= 1 && m <= swarm.max_workers && active_slots.len() == m);
-        assert!(swarm.step < swarm.max_tail, "swarm step {} >= max_tail {}", swarm.step, swarm.max_tail);
-        if swarm.step >= swarm.global_cap {
-            assert!(self.try_grow_swarm(swarm), "failed growing SwarmState KV beyond {} tokens", swarm.global_cap);
-        }
         let mut slot_ids = [0u32; 64];
+        let mut worker_steps = [0u32; 64];
         let mut seen_mask = 0u64;
+        let mut min_active_step = usize::MAX;
+        let mut max_active_step = 0usize;
         for (i, &s) in active_slots.iter().enumerate() {
             assert!((s as usize) < swarm.max_workers, "slot {s} >= max_workers {}", swarm.max_workers);
             assert!((seen_mask & (1u64 << s)) == 0, "duplicate active slot {s}");
             seen_mask |= 1u64 << s;
+            let st = swarm.worker_steps[s as usize];
+            assert!(st < swarm.max_tail, "swarm worker {s} step {st} >= max_tail {}", swarm.max_tail);
+            min_active_step = min_active_step.min(st);
+            max_active_step = max_active_step.max(st);
             slot_ids[i] = s;
+            worker_steps[i] = st as u32;
+        }
+        if max_active_step >= swarm.global_cap {
+            assert!(self.try_grow_swarm(swarm, max_active_step), "failed growing SwarmState KV beyond {} tokens", swarm.global_cap);
         }
         for &tok in tokens {
             assert!((tok as usize) < self.n_vocab, "token id {tok} >= vocab {}", self.n_vocab);
@@ -1036,9 +1346,8 @@ impl MuseEngine {
 
         let scale = 1.0f32 / (HD as f32).sqrt();
         let n_layers = self.layers.len();
-        let cur_pos = swarm.prefix_len + swarm.step;
-        let mut tree_depth = [0u32; 16];
-        tree_depth[0] = swarm.step as u32;
+        let min_cur_pos = swarm.prefix_len + min_active_step;
+        let tree_depth = [0u32; 16];
         let tree_mask = [0u32; 16];
 
         for (il, l) in self.layers.iter().enumerate() {
@@ -1047,61 +1356,94 @@ impl MuseEngine {
             }
             enc.barrier();
 
-            let start_p = if l.is_swa && cur_pos >= SWA { cur_pos - SWA + 1 } else { 0 };
+            let start_p = if l.is_swa && min_cur_pos >= SWA { min_cur_pos - SWA + 1 } else { 0 };
             let prefix_span = swarm.prefix_len.saturating_sub(start_p);
+            let tail_span = if l.is_swa { (max_active_step + 1).min(SWA) } else { max_active_step + 1 };
             let use_hydragen = match force_hydragen {
-                Some(b) => m >= 2 && prefix_span > 0 && b,
-                None => m >= 2 && prefix_span >= 256,
+                Some(b) => prefix_span > 0 && b,
+                None => prefix_span >= 256,
             };
-            let m_stride = if use_hydragen { (m + 1) & !1 } else { 0 };
+            let use_tail_splitk = match force_hydragen {
+                Some(b) => b,
+                None => tail_span >= 256,
+            };
+            let m_stride = if use_hydragen || use_tail_splitk { (m + 1) & !1 } else { 0 };
             let sw_off = swarm.layer_kv_off_halves[il];
             let lt = swarm.layer_tail[il] as u32;
+            let lstride = (swarm.layer_tail[il] + 64) as u32;
 
             enc.pso(&self.p_qk_rope_swarm);
             enc.bytes(&SwarmQkArgs {
                 q_off: A_Q, k_off: A_K, v_off: A_V, qn_off: l.q_norm_off, kn_off: l.k_norm_off, qh_off: A_QH,
                 swarm_off_lo: sw_off as u32, swarm_off_hi: (sw_off >> 32) as u32,
-                prefix_len: swarm.prefix_len as u32, step: swarm.step as u32, layer_tail: lt,
+                prefix_len: swarm.prefix_len as u32, layer_tail: lt, layer_stride: lstride,
                 m_stride: m_stride as u32, is_swa: u32::from(l.is_swa),
-                rope_theta: self.rope_theta, eps: self.rms_eps, scale, slot_ids,
+                rope_theta: self.rope_theta, eps: self.rms_eps, scale, slot_ids, worker_steps,
             }, 5);
             enc.dispatch((NH + NKV, m, 1), HD);
             enc.barrier();
 
-            if use_hydragen {
-                let n_blocks = prefix_span.div_ceil(64);
-                let n_splits = (n_blocks / 8).clamp(1, SPLITS);
+            if use_hydragen || use_tail_splitk {
                 let m_pairs = m.div_ceil(2);
-                enc.pso(&self.p_sdpa_gqa_splitk);
-                enc.bytes(&SdpaGqaArgs {
-                    q_off: A_QH, gate_off: A_GATE, out_off: A_HALF, scratch_off: A_SPLIT,
-                    kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
-                    kv_cap: l.kv_cap, kv_stride: l.kv_stride, pos0: swarm.prefix_len as u32,
-                    m_tokens: m as u32, n_splits: n_splits as u32, is_swa: u32::from(l.is_swa),
-                    m_stride: m_stride as u32, scale, tree_mode: 2, tree_depth, tree_mask,
-                }, 5);
-                enc.dispatch((NKV, m_pairs, n_splits), 128);
-                enc.barrier();
-
-                enc.pso(&self.p_sdpa_swarm_reduce);
-                enc.bytes(&SwarmSdpaArgs {
-                    q_off: A_Q, gate_off: A_GATE, out_off: A_HALF, scratch_off: A_SPLIT,
+                let (n_splits, n_tail_splits) = match (use_hydragen, use_tail_splitk) {
+                    (true, false) => ((prefix_span.div_ceil(64) / 8).clamp(1, SPLITS), 0),
+                    (false, true) => (0, (tail_span.div_ceil(64) / 8).clamp(1, SPLITS)),
+                    (true, true) => {
+                        let p_want = (prefix_span.div_ceil(64) / 8).clamp(1, SPLITS);
+                        let t_want = (tail_span.div_ceil(64) / 8).clamp(1, SPLITS);
+                        if p_want + t_want <= SPLITS {
+                            (p_want, t_want)
+                        } else {
+                            let ps = ((p_want * SPLITS) / (p_want + t_want)).clamp(1, SPLITS - 1);
+                            (ps, SPLITS - ps)
+                        }
+                    }
+                    (false, false) => unreachable!(),
+                };
+                let prefix_floats = m_pairs * NKV * n_splits * 32 * (HD + 2);
+                let tail_scratch_off = A_SPLIT + prefix_floats as u32;
+                let sdpa_args = SwarmSdpaArgs {
+                    q_off: A_Q, gate_off: A_GATE, out_off: if m > 1 { A_HALF } else { A_SDPA }, scratch_off: A_SPLIT,
+                    qh_off: A_QH, tail_scratch_off,
                     kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
                     swarm_off_lo: sw_off as u32, swarm_off_hi: (sw_off >> 32) as u32,
                     kv_cap: l.kv_cap, kv_stride: l.kv_stride, prefix_len: swarm.prefix_len as u32,
-                    step: swarm.step as u32, layer_tail: lt, n_splits: n_splits as u32,
-                    is_swa: u32::from(l.is_swa), out_half: 1, scale, slot_ids,
-                }, 5);
+                    layer_tail: lt, layer_stride: lstride, n_splits: n_splits as u32, n_tail_splits: n_tail_splits as u32,
+                    m_stride: m_stride as u32, is_swa: u32::from(l.is_swa), out_half: u32::from(m > 1),
+                    scale, slot_ids, worker_steps,
+                };
+                if use_hydragen {
+                    enc.pso(&self.p_sdpa_gqa_splitk);
+                    enc.bytes(&SdpaGqaArgs {
+                        q_off: A_QH, gate_off: A_GATE, out_off: A_HALF, scratch_off: A_SPLIT,
+                        kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
+                        kv_cap: l.kv_cap, kv_stride: l.kv_stride, pos0: swarm.prefix_len as u32,
+                        m_tokens: m as u32, n_splits: n_splits as u32, is_swa: u32::from(l.is_swa),
+                        m_stride: m_stride as u32, scale, tree_mode: 2, tree_depth, tree_mask, worker_steps,
+                    }, 5);
+                    enc.dispatch((NKV, m_pairs, n_splits), 128);
+                }
+                if use_tail_splitk {
+                    enc.pso(&self.p_sdpa_swarm_tail_splitk);
+                    enc.bytes(&sdpa_args, 5);
+                    enc.dispatch((NKV, m, n_tail_splits), 128);
+                }
+                enc.barrier();
+
+                enc.pso(&self.p_sdpa_swarm_reduce);
+                enc.bytes(&sdpa_args, 5);
                 enc.dispatch((NH, m, 1), 32);
             } else {
                 enc.pso(&self.p_sdpa_swarm);
                 enc.bytes(&SwarmSdpaArgs {
                     q_off: A_Q, gate_off: A_GATE, out_off: if m > 1 { A_HALF } else { A_SDPA }, scratch_off: A_SPLIT,
+                    qh_off: A_QH, tail_scratch_off: A_SPLIT,
                     kv_off_lo: l.kv_off_halves as u32, kv_off_hi: (l.kv_off_halves >> 32) as u32,
                     swarm_off_lo: sw_off as u32, swarm_off_hi: (sw_off >> 32) as u32,
                     kv_cap: l.kv_cap, kv_stride: l.kv_stride, prefix_len: swarm.prefix_len as u32,
-                    step: swarm.step as u32, layer_tail: lt, n_splits: 0,
-                    is_swa: u32::from(l.is_swa), out_half: u32::from(m > 1), scale, slot_ids,
+                    layer_tail: lt, layer_stride: lstride, n_splits: 0, n_tail_splits: 0,
+                    m_stride: 0, is_swa: u32::from(l.is_swa), out_half: u32::from(m > 1),
+                    scale, slot_ids, worker_steps,
                 }, 5);
                 enc.dispatch((NH, m, 1), 32);
             }
@@ -1167,7 +1509,9 @@ impl MuseEngine {
         enc.end();
         cb.commit();
         wait_ok(&cb, "forward_swarm_step_slots");
-        swarm.step += 1;
+        for &s in active_slots {
+            swarm.worker_steps[s as usize] += 1;
+        }
         swarm.active_m = m;
     }
 
@@ -1186,6 +1530,7 @@ impl MuseEngine {
     /// so we can measure exact long-context attention bandwidth/parity at 8K/32K/64K/131K in milliseconds.
     pub fn tile_kv_to(&mut self, target_pos: usize) {
         assert!(self.pos > 0 && target_pos >= self.pos && target_pos + MAX_BATCH <= self.max_ctx);
+        assert!(self.try_grow_kv(target_pos + MAX_BATCH), "failed growing KV for tile_kv_to({target_pos})");
         let src_len = self.pos;
         let ptr = self.kv_buf.contents().as_ptr() as *mut u16;
         let stride = KV_DIM;

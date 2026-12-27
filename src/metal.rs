@@ -104,8 +104,43 @@ impl Gpu {
         p
     }
 
+    pub fn recommended_working_set_bytes(&self) -> usize {
+        self.dev.recommendedMaxWorkingSetSize() as usize
+    }
+
+    pub fn current_allocated_bytes(&self) -> usize {
+        self.dev.currentAllocatedSize()
+    }
+
+    /// Fallibly allocate a shared Metal buffer while respecting:
+    /// 1) `maxBufferLength`,
+    /// 2) simultaneous transient peak (`cur + alloc_len <= recommendedMaxWorkingSetSize`) while old+new
+    ///    coexist during copy, and
+    /// 3) steady-state GPU working-set headroom (`cur - replacing_len + alloc_len <= 92% recommendedMaxWorkingSetSize`)
+    ///    so `cb.commit()` never aborts with `kIOGPUCommandBufferCallbackErrorOutOfMemory`.
+    pub fn try_buffer_replacing(&self, len: usize, replacing_len: usize) -> Option<Buf> {
+        let alloc_len = len.max(16);
+        if alloc_len > self.dev.maxBufferLength() {
+            return None;
+        }
+        let rec_max = self.dev.recommendedMaxWorkingSetSize() as usize;
+        if rec_max > 0 {
+            let cur = self.dev.currentAllocatedSize();
+            let transient_peak = cur.saturating_add(alloc_len);
+            if transient_peak > rec_max {
+                return None;
+            }
+            let steady_budget = ((rec_max as u128 * 92) / 100) as usize;
+            let steady_projected = cur.saturating_sub(replacing_len).saturating_add(alloc_len);
+            if steady_projected > steady_budget {
+                return None;
+            }
+        }
+        self.dev.newBufferWithLength_options(alloc_len, MTLResourceOptions::StorageModeShared)
+    }
+
     pub fn try_buffer(&self, len: usize) -> Option<Buf> {
-        self.dev.newBufferWithLength_options(len.max(16), MTLResourceOptions::StorageModeShared)
+        self.try_buffer_replacing(len, 0)
     }
 
     pub fn buffer(&self, len: usize) -> Buf {

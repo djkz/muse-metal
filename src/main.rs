@@ -25,6 +25,7 @@ fn main() {
     let mut bench_think: bool = false;
     let mut serve_mode: bool = false;
     let mut swarm_demo: bool = false;
+    let mut swarm_private_bench: bool = false;
     let mut port: u16 = 9931;
     let mut think_alpha: f32 = 0.0;
 
@@ -42,6 +43,7 @@ fn main() {
             "--spec-parity" => { spec_parity = true; }
             "--bench-think" => { bench_think = true; }
             "--swarm-demo" => { swarm_demo = true; }
+            "--swarm-private-bench" => { swarm_private_bench = true; }
             "--serve" => { serve_mode = true; }
             "--port" => { i += 1; port = args[i].parse().unwrap(); }
             "--think-alpha" => { i += 1; think_alpha = args[i].parse().unwrap(); }
@@ -72,6 +74,10 @@ fn main() {
     }
     if swarm_demo {
         run_swarm_demo(&mut eng);
+        return;
+    }
+    if swarm_private_bench {
+        run_swarm_private_bench(&mut eng);
         return;
     }
     if serve_mode {
@@ -241,11 +247,12 @@ fn main() {
 
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
+    assert!(a.iter().chain(b.iter()).all(|x| x.is_finite()), "Non-finite value in parity comparison");
     a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
 }
 
 fn run_selftest(eng: &mut MuseEngine) {
-    assert!(eng.max_ctx >= 2100, "--selftest requires -c >= 2100 (got {})", eng.max_ctx);
+    assert!(eng.max_ctx >= 4900, "--selftest requires -c >= 4900 (got {})", eng.max_ctx);
     let prompt: Vec<u32> = (0..32).map(|k| if k == 0 { 200000 } else { 1000 + (k * 73) % 5000 }).collect();
 
     // 1. Scalar (M=1) vs Batched (M=16) logits & token-major tap parity
@@ -413,6 +420,304 @@ fn run_selftest(eng: &mut MuseEngine) {
     }
     assert!(max_sw_diff < 5e-2, "Hydragen swarm vs serial diff too high: {max_sw_diff}");
     println!("[PASS] 6. Hydragen Shared-Prefix Swarm vs Serial + Elastic Compaction (pos=2600, B=8->3): max_diff={max_sw_diff:.6}");
+
+    // 7. Single-Worker (m == 1) Split-K Hydragen vs Serial Swarm parity at pos=2600 (eliminates m==1 tail straggler penalty!)
+    let mut sw_m1_ser = eng.init_swarm(4, 16);
+    eng.forward_swarm_step_slots(&mut sw_m1_ser, &[2], &[3333], Some(false));
+    let m1_ser = sw_m1_ser.logits_slot(0).to_vec();
+    let mut sw_m1_hyd = eng.init_swarm(4, 16);
+    eng.forward_swarm_step_slots(&mut sw_m1_hyd, &[2], &[3333], Some(true));
+    let m1_diff = max_abs_diff(&m1_ser, sw_m1_hyd.logits_slot(0));
+    assert_eq!(argmax_vec(&m1_ser), sw_m1_hyd.argmax_worker(0).0, "m=1 Hydragen argmax mismatch (diff={m1_diff})");
+    assert!(m1_diff < 1.5e-2, "m=1 Hydragen vs serial diff too high: {m1_diff}");
+    println!("[PASS] 7. m=1 Split-K Hydragen vs Serial Swarm (pos=2600): max_diff={m1_diff:.6}");
+
+    // 8. Chunked M<=64 Suffix Prefill + Heterogeneous worker_steps[64] + try_grow_swarm (> SWA=2048!)
+    //    AND fully-masked SWA pair (`[1, 3]` at steps 2101 & 2151 where min_start > prefix_len -> span_k == 0!)
+    eng.reset();
+    let pre_het: Vec<u32> = (0..2500usize).map(|k| if k == 0 { 200000 } else { (450 + (k * 31) % 7000) as u32 }).collect();
+    eng.prefill(&pre_het, 64);
+    let mut base_ckpt = engine::MusePromptCheckpoint::default();
+    eng.save_checkpoint(&mut base_ckpt);
+    let sufs: Vec<Vec<u32>> = vec![
+        vec![],
+        (0..2100usize).map(|k| 1100 + (k % 5000) as u32).collect(),
+        (0..130usize).map(|k| 2100 + (k * 3) as u32).collect(),
+        (0..2150usize).map(|k| 3100 + (k % 5000) as u32).collect(),
+    ];
+    let dec0: [u32; 4] = [4401, 4402, 4403, 4404];
+    let dec1: [u32; 2] = [5501, 5503]; // fully-masked SWA pair [1, 3] past SWA=2048!
+    let mut sw_het = eng.init_swarm(4, 2400);
+    for w in 0..4 {
+        if !sufs[w].is_empty() {
+            let _ = eng.prefill_swarm_suffix(&mut sw_het, w, &sufs[w], &base_ckpt).expect("prefill_swarm_suffix");
+        }
+    }
+    assert!(sw_het.global_cap >= 2150, "expected try_grow_swarm beyond SWA=2048");
+    eng.restore_checkpoint(&base_ckpt);
+    // Dispatch in `[0, 2, 1, 3]` order so pair 0 `(0, 2)` has `prefix_span > 0` (`use_hydragen = true`)
+    // AND pair 1 `(1, 3)` has `min_start > prefix_len` (`span_k == 0`) INSIDE `k_sdpa_gqa_splitk`!
+    let slots0: [u32; 4] = [0, 2, 1, 3];
+    let toks0: [u32; 4] = [dec0[0], dec0[2], dec0[1], dec0[3]];
+    eng.forward_swarm_step_slots(&mut sw_het, &slots0, &toks0, Some(true));
+    let mut het_d0: Vec<Vec<f32>> = vec![Vec::new(); 4];
+    for (j, &w) in slots0.iter().enumerate() {
+        het_d0[w as usize] = sw_het.logits_slot(j).to_vec();
+    }
+    eng.forward_swarm_step_slots(&mut sw_het, &[1, 3], &dec1, Some(true));
+    let het_d1: Vec<Vec<f32>> = (0..2).map(|j| sw_het.logits_slot(j).to_vec()).collect();
+
+    let mut max_het_diff = 0.0f32;
+    for w in 0..4 {
+        eng.reset();
+        let mut full = pre_het.clone();
+        full.extend_from_slice(&sufs[w]);
+        full.push(dec0[w]);
+        eng.prefill(&full, 64);
+        let d = max_abs_diff(eng.logits(), &het_d0[w]);
+        max_het_diff = max_het_diff.max(d);
+        assert_eq!(eng.argmax().0, argmax_vec(&het_d0[w]), "het step0 argmax mismatch w={w} (diff={d})");
+        if w == 1 || w == 3 {
+            let idx = if w == 1 { 0 } else { 1 };
+            eng.forward_token(dec1[idx], true);
+            let d2 = max_abs_diff(eng.logits(), &het_d1[idx]);
+            max_het_diff = max_het_diff.max(d2);
+            assert_eq!(eng.argmax().0, argmax_vec(&het_d1[idx]), "het step1 argmax mismatch w={w} (diff={d2})");
+        }
+    }
+    assert!(max_het_diff < 5e-2, "Chunked suffix prefill + heterogeneous steps diff too high: {max_het_diff}");
+    println!("[PASS] 8. Chunked Suffix Prefill + Heterogeneous worker_steps[64] + Growth >2048 + Masked SWA Pair (pos=2500, lens=[0,2100,130,2150]): max_diff={max_het_diff:.6}");
+
+    // 9. Private-Tail GQA-16 Split-K (`k_sdpa_swarm_tail_splitk`) parity:
+    //    - Short unsplit prefix (pos=50 < 256 -> n_splits=0, n_tail_splits>0!) with heterogeneous tails [0, 300, 1025, 2200]
+    //    - AND forces `try_grow_swarm` while multiple populated unequal tails already exist!
+    eng.reset();
+    let pre_short: Vec<u32> = (0..50usize).map(|k| if k == 0 { 200000 } else { (600 + (k * 29) % 5000) as u32 }).collect();
+    eng.prefill(&pre_short, 64);
+    let mut short_ckpt = engine::MusePromptCheckpoint::default();
+    eng.save_checkpoint(&mut short_ckpt);
+    let sufs9: Vec<Vec<u32>> = vec![
+        vec![],
+        (0..300usize).map(|k| 1200 + (k * 3) as u32).collect(),
+        (0..1025usize).map(|k| 2200 + (k * 5) as u32).collect(),
+        (0..2200usize).map(|k| 3200 + (k * 7) as u32).collect(),
+    ];
+    let dec9: [u32; 4] = [6101, 6102, 6103, 6104];
+    // Populate w=1 (300) and w=2 (1025) BEFORE w=3 (2200) triggers try_grow_swarm (>2048)!
+    let mut sw9_ser = eng.init_swarm(4, 2400);
+    let mut sw9_sp  = eng.init_swarm(4, 2400);
+    for w in 0..4 {
+        if !sufs9[w].is_empty() {
+            let _ = eng.prefill_swarm_suffix(&mut sw9_ser, w, &sufs9[w], &short_ckpt).expect("sw9_ser suffix");
+            let _ = eng.prefill_swarm_suffix(&mut sw9_sp, w, &sufs9[w], &short_ckpt).expect("sw9_sp suffix");
+        }
+    }
+    eng.restore_checkpoint(&short_ckpt);
+    eng.forward_swarm_step_slots(&mut sw9_ser, &[0, 1, 2, 3], &dec9, Some(false));
+    eng.forward_swarm_step_slots(&mut sw9_sp,  &[0, 1, 2, 3], &dec9, None); // auto: n_splits=0 (prefix=50<256), n_tail_splits>0!
+    let sw9_sp_logits: Vec<Vec<f32>> = (0..4).map(|w| sw9_sp.logits_slot(w).to_vec()).collect();
+    let sw9_ser_logits: Vec<Vec<f32>> = (0..4).map(|w| sw9_ser.logits_slot(w).to_vec()).collect();
+    let mut max_t9_diff = 0.0f32;
+    let mut max_t9_full_diff = 0.0f32;
+    for w in 0..4 {
+        let d = max_abs_diff(&sw9_ser_logits[w], &sw9_sp_logits[w]);
+        max_t9_diff = max_t9_diff.max(d);
+        assert_eq!(argmax_vec(&sw9_ser_logits[w]), argmax_vec(&sw9_sp_logits[w]), "tail splitk vs ser argmax mismatch w={w} (diff={d})");
+
+        // Independent full-prefill reference (catches any shared growth-copy bug!)
+        eng.reset();
+        let mut full = pre_short.clone();
+        full.extend_from_slice(&sufs9[w]);
+        full.push(dec9[w]);
+        eng.prefill(&full, 64);
+        let df = max_abs_diff(eng.logits(), &sw9_sp_logits[w]);
+        max_t9_full_diff = max_t9_full_diff.max(df);
+        assert_eq!(eng.argmax().0, argmax_vec(&sw9_sp_logits[w]), "tail splitk vs full-prefill argmax mismatch w={w} (diff={df})");
+    }
+    assert!(max_t9_diff < 2.5e-2 && max_t9_full_diff < 5e-2, "Private-Tail Split-K diff too high: ser={max_t9_diff}, full={max_t9_full_diff}");
+    println!("[PASS] 9. Private-Tail GQA-16 Split-K + Multi-Tail Growth (pos=50, lens=[0,300,1025,2200]): ser_diff={max_t9_diff:.6}, full_diff={max_t9_full_diff:.6}");
+
+    // 10. Resumable Multi-Turn `append_swarm_tokens` + Pause/Rejoin + SWA Wrap + Slot Recycling Parity
+    eng.reset();
+    let pre10: Vec<u32> = (0..2500usize).map(|k| if k == 0 { 200000 } else { (700 + (k * 43) % 6000) as u32 }).collect();
+    eng.prefill(&pre10, 64);
+    let mut ckpt10 = engine::MusePromptCheckpoint::default();
+    eng.save_checkpoint(&mut ckpt10);
+    let mut sw10 = eng.init_swarm(3, 4096);
+    let mut hist: Vec<Vec<u32>> = vec![Vec::new(); 3];
+
+    // Turn 1: initial heterogeneous appends [1, 65, 2100] (crosses MAX_BATCH=64, SWA_CAP=2560, and try_grow_swarm!)
+    let t1_app: [Vec<u32>; 3] = [
+        vec![8101],
+        (0..65usize).map(|k| 8200 + (k * 3) as u32).collect(),
+        (0..2100usize).map(|k| 8300 + (k % 4000) as u32).collect(),
+    ];
+    for w in 0..3 {
+        let _ = eng.append_swarm_tokens(&mut sw10, w, &t1_app[w], &ckpt10).expect("t1 append");
+        hist[w].extend_from_slice(&t1_app[w]);
+    }
+    // Decode 3 steps on all 3 slots
+    for step in 0..3u32 {
+        let toks = [9001 + step, 9011 + step, 9021 + step];
+        eng.forward_swarm_step_slots(&mut sw10, &[0, 1, 2], &toks, None);
+        for w in 0..3 { hist[w].push(toks[w]); }
+    }
+    // Turn 2: Worker 0 pauses (skips BOTH append AND a `[1, 2]` decode turn!); Workers 1 & 2 get multi-turn
+    // tool-result appends [512, 130] (cur_step > 0, wrapping SWA!), verify returned append logits, decode `[1, 2]`,
+    // then Worker 0 rejoins in reordered batch `[2, 0, 1]`!
+    let t2_w1: Vec<u32> = (0..512usize).map(|k| 9100 + (k * 5) as u32).collect();
+    let t2_w2: Vec<u32> = (0..130usize).map(|k| 9500 + (k * 7) as u32).collect();
+    let app_l1 = eng.append_swarm_tokens(&mut sw10, 1, &t2_w1, &ckpt10).expect("t2 w1 append");
+    hist[1].extend_from_slice(&t2_w1);
+    let hist1_after_app = hist[1].clone();
+    let app_l2 = eng.append_swarm_tokens(&mut sw10, 2, &t2_w2, &ckpt10).expect("t2 w2 append");
+    hist[2].extend_from_slice(&t2_w2);
+    let hist2_after_app = hist[2].clone();
+    // Genuine pause decode: ONLY `[1, 2]` decode while slot 0 stays paused!
+    eng.forward_swarm_step_slots(&mut sw10, &[1, 2], &[9701, 9702], None);
+    hist[1].push(9701);
+    hist[2].push(9702);
+    // Rejoin decode: paused Worker 0 rejoins in reordered `[2, 0, 1]` batch!
+    for step in 0..2u32 {
+        let order: [u32; 3] = [2, 0, 1];
+        let toks: [u32; 3] = [9801 + step, 9811 + step, 9821 + step];
+        eng.forward_swarm_step_slots(&mut sw10, &order, &toks, None);
+        for (bi, &w_u32) in order.iter().enumerate() {
+            let w = w_u32 as usize;
+            hist[w].push(toks[bi]);
+        }
+    }
+    // Slot recycling + surviving-slot isolation: drop slot 2, reuse with 70-token sentinel, then decode ALL `[0, 1, 2]`!
+    sw10.worker_steps[2] = 0;
+    let rec_seq: Vec<u32> = (0..70usize).map(|k| 10100 + (k * 11) as u32).collect();
+    let _ = eng.append_swarm_tokens(&mut sw10, 2, &rec_seq, &ckpt10).expect("recycled append");
+    eng.forward_swarm_step_slots(&mut sw10, &[0, 1, 2], &[10997, 10998, 10999], None);
+    hist[0].push(10997);
+    hist[1].push(10998);
+    let final_l0 = sw10.logits_slot(0).to_vec();
+    let final_l1 = sw10.logits_slot(1).to_vec();
+    let rec_logits = sw10.logits_slot(2).to_vec();
+
+    // Independent from-scratch full-prefill parity for: append logits (w1, w2), surviving workers (w0, w1) post-recycle, and recycled slot 2!
+    let mut max_t10_diff = 0.0f32;
+    for (tag, seq, got) in [
+        ("t2_app_w1", &hist1_after_app, &app_l1),
+        ("t2_app_w2", &hist2_after_app, &app_l2),
+        ("surv_w0", &hist[0], &final_l0),
+        ("surv_w1", &hist[1], &final_l1),
+    ] {
+        eng.reset();
+        let mut full = pre10.clone();
+        full.extend_from_slice(seq);
+        eng.prefill(&full, 64);
+        let d = max_abs_diff(eng.logits(), got);
+        max_t10_diff = max_t10_diff.max(d);
+        assert_eq!(eng.argmax().0, argmax_vec(got), "selftest10 argmax mismatch {tag} (diff={d})");
+    }
+    eng.reset();
+    let mut full_rec = pre10.clone();
+    full_rec.extend_from_slice(&rec_seq);
+    full_rec.push(10999);
+    eng.prefill(&full_rec, 64);
+    let d_rec = max_abs_diff(eng.logits(), &rec_logits);
+    max_t10_diff = max_t10_diff.max(d_rec);
+    assert_eq!(eng.argmax().0, argmax_vec(&rec_logits), "selftest10 recycled argmax mismatch (diff={d_rec})");
+    assert!(max_t10_diff < 5e-2, "Resumable multi-turn append parity diff too high: {max_t10_diff}");
+    println!("[PASS] 10. Resumable Multi-Turn append_swarm_tokens + Pause/Rejoin + SWA Wrap + Slot Recycle: max_diff={max_t10_diff:.6}");
+
+    // 11. Dynamic self.kv_buf growth across INITIAL_GLOBAL_KV_CAP (8192 -> 16384), shrink + checkpoint preservation,
+    //     AND incremental 8K try_grow_swarm past 16384 (16384 -> 24576, NOT 32768)!
+    eng.reset();
+    assert!(eng.try_shrink_kv_to(1), "shrink to initial cap failed");
+    assert_eq!(eng.global_kv_cap, engine::INITIAL_GLOBAL_KV_CAP, "expected initial 8K cap");
+    let seed11: Vec<u32> = (0..engine::SWA_CAP).map(|k| if k == 0 { 200000 } else { (800 + (k * 53) % 7000) as u32 }).collect();
+    let blk60: Vec<u32> = (0..60usize).map(|k| 3100 + k as u32).collect();
+    let blk20: Vec<u32> = (0..20usize).map(|k| 4100 + k as u32).collect();
+    let tok11: u32 = 5123;
+
+    // Path A: grows mid-stream across 8192 inside forward_batch (`8120 -> 8180 -> 8200`)
+    eng.prefill(&seed11, 64);
+    eng.tile_kv_to(8120);
+    assert_eq!(eng.global_kv_cap, 8192, "expected cap still 8192 at pos=8120");
+    eng.forward_batch(&blk60, 0, false);
+    assert_eq!(eng.global_kv_cap, 8192, "expected cap still 8192 at pos=8180");
+    eng.forward_batch(&blk20, 0, false);
+    assert_eq!(eng.global_kv_cap, 16384, "expected dynamic growth 8192 -> 16384 at pos=8200");
+    eng.forward_token(tok11, true);
+    let logits_grown = eng.logits().to_vec();
+
+    // Path B: pre-allocated at 16384 (no mid-stream resize)
+    eng.reset();
+    assert!(eng.try_grow_kv(16384));
+    eng.prefill(&seed11, 64);
+    eng.tile_kv_to(8120);
+    eng.forward_batch(&blk60, 0, false);
+    eng.forward_batch(&blk20, 0, false);
+    eng.forward_token(tok11, true);
+    let logits_prealloc = eng.logits().to_vec();
+    let d_grow = max_abs_diff(&logits_grown, &logits_prealloc);
+    assert_eq!(argmax_vec(&logits_grown), argmax_vec(&logits_prealloc), "dynkv growth argmax mismatch (diff={d_grow})");
+    assert!(d_grow < 1e-4, "dynkv mid-stream growth diff too high: {d_grow}");
+
+    // Shrink + genuine SWA-evicting checkpoint restore parity (16384 -> 8192 while live pos=3000,
+    // then overwrite 600 tokens > 512 slack so SWA ring history needed by pos=3000 is genuinely evicted!)
+    let pre11: Vec<u32> = (0..3000usize).map(|k| if k == 0 { 200000 } else { (900 + (k * 61) % 6000) as u32 }).collect();
+    let overwrite600: Vec<u32> = (0..600usize).map(|k| 6000 + (k * 13) as u32).collect();
+    eng.reset();
+    assert_eq!(eng.global_kv_cap, 16384);
+    eng.prefill(&pre11, 64);
+    let mut ckpt11 = engine::MusePromptCheckpoint::default();
+    eng.save_checkpoint(&mut ckpt11);
+    assert!(eng.try_shrink_kv_to(3000), "shrink 16384 -> 8192 failed");
+    assert_eq!(eng.global_kv_cap, 8192, "expected cap shrunk back to 8192");
+    eng.forward_token(tok11, true);
+    let logits_shrunk = eng.logits().to_vec();
+    eng.prefill(&overwrite600, 64); // evicts SWA ring positions required by pos=3000!
+    assert!(!eng.can_rewind(3000), "expected SWA ring eviction after +601 tokens");
+    eng.restore_checkpoint(&ckpt11);
+    eng.forward_token(tok11, true);
+    let logits_restored = eng.logits().to_vec();
+    eng.reset();
+    eng.prefill(&pre11, 64);
+    eng.forward_token(tok11, true);
+    let logits_clean11 = eng.logits().to_vec();
+    let d_shrink = max_abs_diff(&logits_clean11, &logits_shrunk).max(max_abs_diff(&logits_clean11, &logits_restored));
+    assert_eq!(argmax_vec(&logits_clean11), argmax_vec(&logits_shrunk), "dynkv shrink argmax mismatch");
+    assert_eq!(argmax_vec(&logits_clean11), argmax_vec(&logits_restored), "dynkv ckpt restore argmax mismatch");
+    assert!(d_shrink < 1e-4, "dynkv shrink/restore diff too high: {d_shrink}");
+
+    // Populated unequal tails + unaligned 16383 -> 16384 -> 24576 swarm growth parity (NO doubling cliff to 32766!)
+    eng.reset();
+    eng.prefill(&pre11, 64);
+    let mut ckpt_sw11 = engine::MusePromptCheckpoint::default();
+    eng.save_checkpoint(&mut ckpt_sw11);
+    let mut sw11 = eng.init_swarm(2, 65536);
+    let tail0: Vec<u32> = (0..50usize).map(|k| 7100 + k as u32).collect();
+    let tail1: Vec<u32> = (0..210usize).map(|k| 7500 + (k * 3) as u32).collect();
+    let _ = eng.append_swarm_tokens(&mut sw11, 0, &tail0, &ckpt_sw11).expect("sw11 tail0");
+    let _ = eng.append_swarm_tokens(&mut sw11, 1, &tail1, &ckpt_sw11).expect("sw11 tail1");
+    assert!(eng.try_grow_swarm(&mut sw11, 16382));
+    assert_eq!(sw11.global_cap, 16383, "expected unaligned cap 16383");
+    assert!(eng.try_grow_swarm(&mut sw11, 16383));
+    assert_eq!(sw11.global_cap, 16384, "expected clamp to 16384 (not 32766!), got {}", sw11.global_cap);
+    assert!(eng.try_grow_swarm(&mut sw11, 16384));
+    assert_eq!(sw11.global_cap, 24576, "expected 8K linear step 16384 -> 24576, got {}", sw11.global_cap);
+    eng.forward_swarm_step_slots(&mut sw11, &[0, 1], &[8801, 8802], None);
+    let sw11_l0 = sw11.logits_slot(0).to_vec();
+    let sw11_l1 = sw11.logits_slot(1).to_vec();
+    let mut d_sw11 = 0.0f32;
+    for (tail, dec, got, tag) in [(&tail0, 8801u32, &sw11_l0, "w0"), (&tail1, 8802u32, &sw11_l1, "w1")] {
+        eng.reset();
+        let mut full = pre11.clone();
+        full.extend_from_slice(tail);
+        full.push(dec);
+        eng.prefill(&full, 64);
+        let d = max_abs_diff(eng.logits(), got);
+        d_sw11 = d_sw11.max(d);
+        assert_eq!(eng.argmax().0, argmax_vec(got), "sw11 populated resize argmax mismatch {tag} (diff={d})");
+    }
+    assert!(d_sw11 < 5e-2, "sw11 populated resize diff too high: {d_sw11}");
+    println!("[PASS] 11. Dynamic KV Growth (8K->16K), Shrink+SWA-Evict Ckpt (16K->8K), & Unaligned 8K Populated Swarm (16383->16384->24576): grow={d_grow:.6}, shrink={d_shrink:.6}, sw={d_sw11:.6}");
     println!("ALL SELFTESTS PASSED!");
 }
 
@@ -848,5 +1153,91 @@ fn run_swarm_demo(eng: &mut MuseEngine) {
     );
     for (w, ans, snip) in samples {
         println!("  [worker {:02}] ans={:?} | {:?}...", w, ans, snip);
+    }
+}
+
+fn run_swarm_private_bench(eng: &mut MuseEngine) {
+    println!("=== SWARM PRIVATE-TAIL vs SHARED-PREFIX BENCHMARK (M5 Max) ===");
+    // 1. Track 1 Inter-task regime: short shared prefix (400 tok) + long private tails (4K..140K)
+    eng.reset();
+    let pre400: Vec<u32> = (0..400usize).map(|k| if k == 0 { 200000 } else { (500 + (k * 37) % 7000) as u32 }).collect();
+    eng.prefill(&pre400, 64);
+
+    println!("\n[Track 1: Inter-Task Private Tails, prefix=400]");
+    println!("  {:>3} | {:>16} | {:>10} | {:>10} | {:>10} | {:>8}", "B", "Private Tails", "ms/step", "agg tok/s", "tok/s/w", "KV GiB");
+    let cases: &[(usize, Vec<usize>, &str)] = &[
+        (1,  vec![4_000],  "1x4K"),
+        (3,  vec![4_000; 3],  "3x4K"),
+        (6,  vec![4_000; 6],  "6x4K"),
+        (10, vec![4_000; 10], "10x4K"),
+        (1,  vec![40_000],  "1x40K"),
+        (3,  vec![40_000; 3],  "3x40K"),
+        (6,  vec![40_000; 6],  "6x40K"),
+        (10, vec![40_000; 10], "10x40K"),
+        (1,  vec![100_000],  "1x100K"),
+        (3,  vec![100_000; 3],  "3x100K"),
+        (6,  vec![100_000; 6],  "6x100K"),
+        (10, vec![100_000; 10], "10x100K"),
+        (1,  vec![140_000],  "1x140K"),
+        (3,  vec![140_000; 3],  "3x140K"),
+        (6,  vec![140_000; 6],  "6x140K"),
+        (8,  vec![40_000, 40_000, 40_000, 40_000, 40_000, 40_000, 40_000, 140_000], "7x40K+1x140K"),
+    ];
+    for (b, tails, label) in cases {
+        let max_t = *tails.iter().max().unwrap();
+        let Some(mut sw) = eng.try_init_swarm(*b, max_t + 16) else {
+            println!("  {:>3} | {:>16} | ALLOC FAILED", b, label);
+            continue;
+        };
+        if !eng.try_grow_swarm(&mut sw, max_t + 12) {
+            println!("  {:>3} | {:>16} | GROW FAILED", b, label);
+            continue;
+        }
+        for w in 0..*b {
+            sw.worker_steps[w] = tails[w];
+        }
+        let slots: Vec<u32> = (0..*b as u32).collect();
+        let toks: Vec<u32> = (0..*b).map(|w| 1200 + w as u32).collect();
+        // Warmup 2 steps, time 8 steps
+        for _ in 0..2 {
+            eng.forward_swarm_step_slots(&mut sw, &slots, &toks, None);
+        }
+        let t0 = Instant::now();
+        for _ in 0..8 {
+            eng.forward_swarm_step_slots(&mut sw, &slots, &toks, None);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / 8.0;
+        let agg = (*b as f64) / (ms / 1000.0);
+        let per_w = agg / (*b as f64);
+        let gib = sw.kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        println!("  {:>3} | {:>16} | {:>10.2} | {:>10.1} | {:>10.1} | {:>8.2}", b, label, ms, agg, per_w, gib);
+    }
+
+    // 2. Track 2 Intra-task regime: long shared prefix (40K) + short private tails (256)
+    eng.reset();
+    let seed: Vec<u32> = (0..engine::SWA_CAP).map(|k| if k == 0 { 200000 } else { (500 + (k * 41) % 9000) as u32 }).collect();
+    eng.prefill(&seed, 64);
+    eng.tile_kv_to(40_000);
+    println!("\n[Track 2: Intra-Task Shared Prefix, prefix=40K + private=256]");
+    println!("  {:>3} | {:>16} | {:>10} | {:>10} | {:>10} | {:>8}", "B", "Regime", "ms/step", "agg tok/s", "tok/s/w", "KV GiB");
+    for &b in &[1usize, 3, 6, 10, 16, 32] {
+        let Some(mut sw) = eng.try_init_swarm(b, 512) else { continue; };
+        for w in 0..b {
+            sw.worker_steps[w] = 256;
+        }
+        let slots: Vec<u32> = (0..b as u32).collect();
+        let toks: Vec<u32> = (0..b).map(|w| 1200 + w as u32).collect();
+        for _ in 0..2 {
+            eng.forward_swarm_step_slots(&mut sw, &slots, &toks, None);
+        }
+        let t0 = Instant::now();
+        for _ in 0..8 {
+            eng.forward_swarm_step_slots(&mut sw, &slots, &toks, None);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / 8.0;
+        let agg = (b as f64) / (ms / 1000.0);
+        let per_w = agg / (b as f64);
+        let gib = sw.kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        println!("  {:>3} | {:>16} | {:>10.2} | {:>10.1} | {:>10.1} | {:>8.2}", b, "40Ksh+256priv", ms, agg, per_w, gib);
     }
 }
